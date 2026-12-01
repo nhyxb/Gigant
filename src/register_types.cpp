@@ -6,6 +6,7 @@
 
 #include "gigant_grid.h"
 #include "gigant_input.h"
+#include "gigant_multimesh.h"
 #include "gigant_noise.h"
 #include "gigant_origin.h"
 #include "gigant_test_node.h"
@@ -25,6 +26,8 @@ void initialize_gigant_module(ModuleInitializationLevel p_level) {
 	GDREGISTER_CLASS(GigantFloatingOrigin);
 	GDREGISTER_CLASS(GigantInputState);
 	GDREGISTER_CLASS(GigantInputNode);
+	// 阶段 1 PoC-03 核心模块（ADR-13）：MultiMesh 尾部交换与双向映射，仅 PoC 使用。
+	GDREGISTER_CLASS(GigantMultiMeshPool);
 }
 
 void uninitialize_gigant_module(ModuleInitializationLevel p_level) {

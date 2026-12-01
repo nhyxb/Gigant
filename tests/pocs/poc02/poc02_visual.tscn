@@ -1,0 +1,6 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://tests/pocs/poc02/poc02_visual.gd" id="1_poc02"]
+
+[node name="Poc02Visual" type="Node3D"]
+script = ExtResource("1_poc02")

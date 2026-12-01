@@ -9,8 +9,12 @@
 
 ## 当前进度
 
-阶段 1 第一步（GDExtension 构建管线 + 双端交叉编译 + 最小冒烟节点）已完成。
-**尚未实现任何游戏玩法，也未执行 PoC-01/02/03/04**（对齐 AGENTS.md §4 阶段纪律）。
+阶段 1 第一步（GDExtension 构建管线 + 双端交叉编译 + 最小冒烟节点）与第二步
+（大世界坐标 / 格点哈希噪声 / 浮动原点 / 统一输入）已完成；
+第三步已按正式排期执行 **PoC-01 / PoC-02 / PoC-03**（决策与红线见
+[ADR-12](docs/adr/ADR-12-poc010203-scheduling.md)，Linux 实测数据与真机运行方式见
+[tests/pocs/README.md](tests/pocs/README.md)；ADR-05 待 Android 真机数据回填后裁定）。
+**未实现任何游戏玩法，未执行 PoC-04**（对齐 AGENTS.md §4 阶段纪律）。
 
 | 组件 | 版本基线 |
 | :-- | :-- |
@@ -33,7 +37,8 @@ Gigant/
 ├── scripts/main/main.gd            # 主场景胶水：仅调用 C++ 冒烟节点，无玩法逻辑
 ├── scenes/main/main.tscn           # 主场景：Main(Node3D) + CppProbe(GigantTestNode)
 ├── tests/smoke/gigant_smoke_test.gd# headless 冒烟断言（退出码 0/1）
-├── docs/adr/                       # 新增决策记录（不改动已冻结的评审文档）
+├── tests/pocs/                     # 阶段 1 PoC-01/02/03（入口 UI / 基准 / 可视模式，见 tests/pocs/README.md）
+├── docs/adr/                       # 决策记录（ADR-07 起；不改动已冻结的评审文档）
 ├── thirdparty/godot-cpp            # git submodule（固定提交）
 └── bin/                            # 构建产物（gitignore）：libgigant.<platform>.<target>.<arch>.so
 ```

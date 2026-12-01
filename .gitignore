@@ -1,0 +1,12 @@
+# Godot 4
+.godot/
+*.translation
+
+# Export output
+/builds/
+
+# Export credentials (keystore passwords etc.)
+export_credentials.cfg
+
+# OS
+.DS_Store

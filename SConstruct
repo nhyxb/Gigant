@@ -47,6 +47,10 @@ if target_key not in SUPPORTED_TARGETS:
 
 env.Append(CPPPATH=["src/"])
 
+# 跨平台按位一致保障（ADR-09 §7）：禁止编译器 FMA 收缩差异（GCC 默认 fast、Clang 默认 on），
+# 使噪声/坐标换算的 IEEE754 运算在 Linux x86_64 与 Android ARM64 输出完全一致。
+env.Append(CCFLAGS=["-ffp-contract=off"])
+
 sources = Glob("src/*.cpp")
 
 # 输出命名遵循 godot-cpp 约定：libgigant.<platform>.<target>.<arch>.so

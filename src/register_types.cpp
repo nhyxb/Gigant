@@ -4,6 +4,10 @@
 #include <godot_cpp/core/defs.hpp>
 #include <godot_cpp/godot.hpp>
 
+#include "gigant_grid.h"
+#include "gigant_input.h"
+#include "gigant_noise.h"
+#include "gigant_origin.h"
 #include "gigant_test_node.h"
 
 using namespace godot;
@@ -13,8 +17,14 @@ void initialize_gigant_module(ModuleInitializationLevel p_level) {
 		return;
 	}
 
-	// 阶段 1 只注册冒烟节点，不注册任何游戏系统。
+	// 阶段 1 第一步冒烟节点 + 第二步底层基础设施（ADR-08 ~ ADR-11），
+	// 不注册任何游戏玩法系统（对齐 AGENTS.md §4）。
 	GDREGISTER_CLASS(GigantTestNode);
+	GDREGISTER_CLASS(GigantWorldGrid);
+	GDREGISTER_CLASS(GigantLatticeNoise);
+	GDREGISTER_CLASS(GigantFloatingOrigin);
+	GDREGISTER_CLASS(GigantInputState);
+	GDREGISTER_CLASS(GigantInputNode);
 }
 
 void uninitialize_gigant_module(ModuleInitializationLevel p_level) {

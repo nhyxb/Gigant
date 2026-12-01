@@ -1,6 +1,7 @@
 ; Gigant (巨临) project configuration
 ; Baseline: official Godot 4.7 standard release + Jolt Physics 3D (see AGENTS.md).
 ; Renderers: Forward+ on Linux PC (default), Mobile on Android ARM64 (minimum compatibility baseline).
+; Android orientation: locked to Landscape here (ADR-04: no Vulkan pre-rotation code in the project).
 
 config_version=5
 
@@ -15,6 +16,7 @@ config/icon="res://icon.svg"
 
 window/size/viewport_width=1600
 window/size/viewport_height=900
+window/handheld/orientation=0
 
 [physics]
 

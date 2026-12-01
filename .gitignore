@@ -10,3 +10,14 @@ export_credentials.cfg
 
 # OS
 .DS_Store
+
+# GDExtension build output (scons -> bin/)
+/bin/
+
+# SCons build signature database / object files
+.sconsign.dblite
+*.os
+*.o
+
+# Local Python venv used to run SCons
+.venv/

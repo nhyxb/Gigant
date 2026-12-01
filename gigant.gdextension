@@ -1,0 +1,18 @@
+; Gigant（巨临）GDExtension 清单
+; 基线：官方 Godot 4.7.x 标准发行版 + 官方单精度构建（AGENTS.md §2），API 版本见 ADR-07。
+; 输出由 SConstruct 生成，命名遵循 godot-cpp 约定：
+;   libgigant.<platform>.<target>.<arch>.so
+; 构建：scons platform=linux arch=x86_64 target=template_debug
+
+[configuration]
+
+entry_symbol = "gigant_library_init"
+compatibility_minimum = "4.7"
+reloadable = false
+
+[libraries]
+
+linux.debug.x86_64 = "res://bin/libgigant.linux.template_debug.x86_64.so"
+linux.release.x86_64 = "res://bin/libgigant.linux.template_release.x86_64.so"
+android.debug.arm64 = "res://bin/libgigant.android.template_debug.arm64.so"
+android.release.arm64 = "res://bin/libgigant.android.template_release.arm64.so"

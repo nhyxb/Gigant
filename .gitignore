@@ -11,6 +11,12 @@ export_credentials.cfg
 # OS
 .DS_Store
 
+# Temporary logs (e.g. poc_android.log, stage 2 / ADR-15 §2.4)
+*.log
+
+# External non-open-source art assets (ADR-05 §5 / ADR-15 §2.4: whitebox fallback stays in-repo)
+/assets/external/
+
 # GDExtension build output (scons -> bin/)
 /bin/
 

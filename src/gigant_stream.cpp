@@ -1,0 +1,641 @@
+#include "gigant_stream.h"
+
+#include "gigant_grid.h"
+
+#include <godot_cpp/classes/collision_shape3d.hpp>
+#include <godot_cpp/classes/height_map_shape3d.hpp>
+#include <godot_cpp/classes/node3d.hpp>
+#include <godot_cpp/classes/thread.hpp>
+#include <godot_cpp/core/class_db.hpp>
+#include <godot_cpp/core/error_macros.hpp>
+#include <godot_cpp/core/memory.hpp>
+
+#include <chrono>
+#include <cmath>
+
+using namespace godot;
+
+namespace {
+constexpr int64_t CHUNK_M = gigant::grid::CHUNK_SIZE;
+
+String _i(int64_t p_v) {
+	return String::num_int64(p_v);
+}
+
+int64_t floor_div_i64(int64_t p_a, int64_t p_b) {
+	int64_t q = p_a / p_b;
+	int64_t r = p_a % p_b;
+	if (r != 0 && ((r < 0) != (p_b < 0))) {
+		q -= 1;
+	}
+	return q;
+}
+} // namespace
+
+GigantStreamScheduler::GigantStreamScheduler() {
+}
+
+GigantStreamScheduler::~GigantStreamScheduler() {
+	// 场景树拆除前先收线程池（join 后无任何在途任务引用本对象）。
+	_stop_pool();
+}
+
+// ---- 线程池 ----
+
+void GigantStreamScheduler::_worker_loop() {
+	while (true) {
+		std::function<void()> job;
+		{
+			std::unique_lock<std::mutex> lock(job_mutex);
+			job_cv.wait(lock, [this]() { return pool_stop.load() || !job_queue.empty(); });
+			if (pool_stop.load() && job_queue.empty()) {
+				return;
+			}
+			job = std::move(job_queue.front());
+			job_queue.pop_front();
+		}
+		job(); // 纯数据计算，无 SceneTree 引用（ISS-06 结构性保证）
+	}
+}
+
+void GigantStreamScheduler::_enqueue_chunk_job(const ChunkKey &p_key) {
+	// 捕获共享高度权威源（RefCounted 原子引用计数，跨线程安全）；不捕获任何 Node。
+	const Ref<GigantTerrainHeight> height = this->height;
+	pending_jobs.fetch_add(1);
+	{
+		std::unique_lock<std::mutex> lock(job_mutex);
+		job_queue.push_back([this, p_key, height]() {
+			const bool off_main = !Thread::is_main_thread();
+			double usec = 0.0;
+			const PackedFloat32Array data = _bake_payload(p_key, off_main, usec);
+			JobResult result;
+			result.key = p_key;
+			result.data = data;
+			result.compute_usec = usec;
+			result.ran_off_main = off_main;
+			result.from_cache = false;
+			{
+				std::unique_lock<std::mutex> rlock(result_mutex);
+				ready_results.push_back(std::move(result));
+			}
+			pending_jobs.fetch_sub(1);
+		});
+	}
+	job_cv.notify_one();
+}
+
+void GigantStreamScheduler::_stop_pool() {
+	pool_stop.store(true);
+	job_cv.notify_all();
+	for (std::thread &t : workers) {
+		if (t.joinable()) {
+			t.join();
+		}
+	}
+	workers.clear();
+}
+
+// ---- 生命周期 ----
+
+bool GigantStreamScheduler::setup(const Ref<GigantQualityProfile> &p_profile,
+		const Ref<GigantTerrainHeight> &p_height) {
+	ERR_FAIL_COND_V_MSG(initialized, false, "GigantStreamScheduler.setup: already initialized");
+	ERR_FAIL_COND_V_MSG(p_profile.is_null(), false,
+			"GigantStreamScheduler.setup: profile must not be null");
+	ERR_FAIL_COND_V_MSG(!p_profile->is_loaded(), false,
+			"GigantStreamScheduler.setup: profile is not loaded");
+	ERR_FAIL_COND_V_MSG(p_height.is_null(), false,
+			"GigantStreamScheduler.setup: height authority must not be null");
+
+	height = p_height;
+	ring_radius_m[RING_PHYSICS] = p_profile->get_physics_radius_m();
+	ring_radius_m[RING_S0] = p_profile->get_s0_fine_render_radius_m();
+	ring_radius_m[RING_S1] = p_profile->get_s1_far_lod_radius_m();
+	ring_radius_m[RING_S2] = p_profile->get_s2_roaming_base_radius_m();
+	lru_cap = p_profile->get_lru_chunk_cache_max();
+
+	// 线程池（后台纯数据计算；线程数 = Profile 上限，对齐设计文档 §二 L2）。
+	const int64_t threads = p_profile->get_background_threads_max();
+	for (int64_t i = 0; i < threads; i++) {
+		workers.emplace_back([this]() { _worker_loop(); });
+	}
+
+	// 物理圈容器（主线程；区块体挂其下）。
+	Node3D *root = memnew(Node3D);
+	root->set_name("PhysicsRingRoot");
+	ring_root = root;
+	add_child(root);
+
+	initialized = true;
+	dirty = true;
+	return true;
+}
+
+void GigantStreamScheduler::set_giant_scale(double p_scale) {
+	ERR_FAIL_COND_MSG(p_scale < 0.0, "GigantStreamScheduler.set_giant_scale: scale must be >= 0");
+	if (p_scale != giant_scale) {
+		giant_scale = p_scale;
+		if (initialized) {
+			// S2 半径变化即时重算期望集（纯数据差分，主线程安全）。
+			_recompute_wanted_sets();
+		} else {
+			dirty = true;
+		}
+	}
+}
+
+void GigantStreamScheduler::set_max_commits_per_frame(int64_t p_max) {
+	ERR_FAIL_COND_MSG(p_max < 1, "GigantStreamScheduler.set_max_commits_per_frame: must be >= 1");
+	max_commits_per_frame = p_max;
+}
+
+void GigantStreamScheduler::set_recenter_threshold_m(double p_meters) {
+	ERR_FAIL_COND_MSG(p_meters <= 0.0, "GigantStreamScheduler.set_recenter_threshold_m: must be > 0");
+	recenter_threshold_m = p_meters;
+}
+
+void GigantStreamScheduler::set_center_global(int64_t p_chunk_x, int64_t p_chunk_z,
+		const Vector3 &p_offset) {
+	if (!initialized) {
+		return;
+	}
+	int64_t cx = p_chunk_x;
+	int64_t cz = p_chunk_z;
+	double ox = (double)p_offset.x;
+	double oz = (double)p_offset.z;
+	gigant::grid::normalize(cx, cz, ox, oz);
+	const double gx = (double)cx * (double)CHUNK_M + ox;
+	const double gz = (double)cz * (double)CHUNK_M + oz;
+
+	if (!dirty && center_set) {
+		const double dx = gx - center_gx;
+		const double dz = gz - center_gz;
+		if (std::sqrt(dx * dx + dz * dz) < recenter_threshold_m) {
+			return; // 稳态 no-op（每帧调用的低成本路径）
+		}
+	}
+	center_gx = gx;
+	center_gz = gz;
+	center_set = true;
+	dirty = false;
+	_recompute_wanted_sets();
+}
+
+void GigantStreamScheduler::_recompute_wanted_sets() {
+	for (int64_t ring = 0; ring < RING_COUNT; ring++) {
+		wanted[(size_t)ring].clear();
+		double radius = ring_radius_m[(size_t)ring];
+		if (ring == RING_S2) {
+			radius *= giant_scale;
+		}
+		if (radius <= 0.0) {
+			_diff_ring(ring);
+			continue;
+		}
+		// 候选范围（中心 ± 半径的区块包围盒，向两侧各外扩一格：
+		// AABB 恰与圆域边界相触的区块（最近距离 == 半径）也必须进入候选，合同为 ≤）。
+		const int64_t cx_lo = floor_div_i64((int64_t)std::floor(center_gx - radius) - CHUNK_M + 1, CHUNK_M);
+		const int64_t cx_hi = floor_div_i64((int64_t)std::floor(center_gx + radius) + CHUNK_M - 1, CHUNK_M);
+		const int64_t cz_lo = floor_div_i64((int64_t)std::floor(center_gz - radius) - CHUNK_M + 1, CHUNK_M);
+		const int64_t cz_hi = floor_div_i64((int64_t)std::floor(center_gz + radius) + CHUNK_M - 1, CHUNK_M);
+		const double r2 = radius * radius;
+		for (int64_t cz = cz_lo; cz <= cz_hi; cz++) {
+			const double z0 = (double)(cz * CHUNK_M);
+			const double z1 = z0 + (double)CHUNK_M;
+			const double cz_near = center_gz < z0 ? z0 : (center_gz > z1 ? z1 : center_gz);
+			for (int64_t cx = cx_lo; cx <= cx_hi; cx++) {
+				const double x0 = (double)(cx * CHUNK_M);
+				const double x1 = x0 + (double)CHUNK_M;
+				const double cx_near = center_gx < x0 ? x0 : (center_gx > x1 ? x1 : center_gx);
+				const double ddx = cx_near - center_gx;
+				const double ddz = cz_near - center_gz;
+				if (ddx * ddx + ddz * ddz <= r2) {
+					ChunkKey key;
+					key.x = cx;
+					key.z = cz;
+					key.ring = (int32_t)ring;
+					wanted[(size_t)ring].insert(key);
+				}
+			}
+		}
+		_diff_ring(ring);
+	}
+}
+
+void GigantStreamScheduler::_diff_ring(int64_t p_ring) {
+	const size_t ring = (size_t)p_ring;
+	// 1) 活跃 → 卸载（期望集外）。
+	std::vector<ChunkKey> to_unload;
+	to_unload.reserve(active[ring].size());
+	for (const auto &kv : active[ring]) {
+		if (wanted[ring].find(kv.first) == wanted[ring].end()) {
+			to_unload.push_back(kv.first);
+		}
+	}
+	for (const ChunkKey &key : to_unload) {
+		_deactivate_chunk(key);
+	}
+	// 2) 期望 → 加载（在途去重；缓存命中直挂，未命中入后台队列）。
+	for (const ChunkKey &key : wanted[ring]) {
+		if (active[ring].find(key) != active[ring].end()) {
+			continue;
+		}
+		if (inflight.find(key) != inflight.end()) {
+			continue; // 任务在途 / 缓存命中待提交，不重复入队
+		}
+		JobResult hit;
+		if (_cache_touch(key, hit)) {
+			lru_hits += 1;
+			ring_cache_hits[ring] += 1;
+			hit.key = key;
+			inflight.insert(key);
+			{
+				std::unique_lock<std::mutex> rlock(result_mutex);
+				ready_results.push_back(std::move(hit));
+			}
+		} else {
+			lru_misses += 1;
+			ring_cache_misses[ring] += 1;
+			inflight.insert(key);
+			_enqueue_chunk_job(key);
+		}
+	}
+}
+
+void GigantStreamScheduler::_deactivate_chunk(const ChunkKey &p_key) {
+	const size_t ring = (size_t)p_key.ring;
+	auto it = active[ring].find(p_key);
+	if (it == active[ring].end()) {
+		return;
+	}
+	ActiveChunk chunk = std::move(it->second);
+	active[ring].erase(it);
+	unloaded_total[ring] += 1;
+	// 负载进 LRU 缓存（数据保留，节点不保留——节点生命周期只属于活跃集；
+	// 烘焙线程证据随负载保留，供缓存重挂后的 ISS-06 断言链）。
+	_cache_put(p_key, chunk.data, chunk.compute_usec, chunk.ran_off_main);
+	if (chunk.body != nullptr) {
+		// 节点释放统一走主线程批量提交（ISS-06）。
+		pending_unloads.push_back(chunk.body);
+	}
+}
+
+void GigantStreamScheduler::_activate_chunk(const JobResult &p_result) {
+	const size_t ring = (size_t)p_result.key.ring;
+	ActiveChunk chunk;
+	chunk.data = p_result.data;
+	chunk.compute_usec = p_result.compute_usec;
+	chunk.from_cache = p_result.from_cache;
+	chunk.ran_off_main = p_result.ran_off_main;
+	tasks_total += 1;
+	if (p_result.ran_off_main) {
+		tasks_off_main += 1;
+	}
+	if (p_result.key.ring == RING_PHYSICS) {
+		// ADR-05 方案 B：静态 HeightMapShape3D，map_data 载入时一次写入、运行时零覆写。
+		StaticBody3D *body = memnew(StaticBody3D);
+		body->set_name(String("PhysChunk_") + _i(p_result.key.x) + "_" + _i(p_result.key.z));
+		CollisionShape3D *cs = memnew(CollisionShape3D);
+		Ref<HeightMapShape3D> shape;
+		shape.instantiate();
+		shape->set_map_width((int32_t)(PHYS_CELLS_PER_SIDE + 1));
+		shape->set_map_depth((int32_t)(PHYS_CELLS_PER_SIDE + 1));
+		shape->set_map_data(p_result.data);
+		physics_map_writes += 1; // 每区块恰一次；physics_map_overwrites 恒 0（结构保证）
+		cs->set_shape(shape);
+		body->add_child(cs);
+		// 中心锚定（与 PoC-01 口径一致）：区块 (cx,cz) 中心 = (cx*64+32, 0, cz*64+32)。
+		const double ogx = (double)origin_chunk_x * CHUNK_M + origin_off_x;
+		const double ogz = (double)origin_chunk_z * CHUNK_M + origin_off_z;
+		body->set_position(Vector3(
+				(float)((double)(p_result.key.x * CHUNK_M + CHUNK_M / 2) - ogx),
+				0.0f,
+				(float)((double)(p_result.key.z * CHUNK_M + CHUNK_M / 2) - ogz)));
+		ring_root->add_child(body);
+		chunk.body = body;
+	}
+	active[ring][p_result.key] = std::move(chunk);
+	loaded_total[ring] += 1;
+}
+
+// ---- LRU ----
+
+void GigantStreamScheduler::_cache_put(const ChunkKey &p_key,
+		const PackedFloat32Array &p_data, double p_usec, bool p_off_main) {
+	auto it = lru_map.find(p_key);
+	if (it != lru_map.end()) {
+		// 重复卸载：更新数据并触碰。
+		it->second.data = p_data;
+		it->second.compute_usec = p_usec;
+		lru_order.erase(it->second.lru_it);
+		lru_order.push_front(p_key);
+		it->second.lru_it = lru_order.begin();
+		return;
+	}
+	lru_order.push_front(p_key);
+	CacheEntry entry;
+	entry.data = p_data;
+	entry.compute_usec = p_usec;
+	entry.ran_off_main = p_off_main;
+	entry.lru_it = lru_order.begin();
+	lru_map.emplace(p_key, std::move(entry));
+	_cache_evict_to_cap();
+}
+
+bool GigantStreamScheduler::_cache_touch(const ChunkKey &p_key, JobResult &r_out) {
+	auto it = lru_map.find(p_key);
+	if (it == lru_map.end()) {
+		return false;
+	}
+	// 移至队首（最近使用）。
+	lru_order.erase(it->second.lru_it);
+	lru_order.push_front(p_key);
+	it->second.lru_it = lru_order.begin();
+	r_out.data = it->second.data;
+	r_out.compute_usec = it->second.compute_usec;
+	r_out.ran_off_main = it->second.ran_off_main;
+	r_out.from_cache = true;
+	// 命中即出缓存（负载回到活跃集；缓存只存非活跃数据）。
+	lru_order.erase(it->second.lru_it);
+	lru_map.erase(it);
+	return true;
+}
+
+void GigantStreamScheduler::_cache_evict_to_cap() {
+	while ((int64_t)lru_map.size() > lru_cap) {
+		const ChunkKey victim = lru_order.back();
+		lru_order.pop_back();
+		lru_map.erase(victim);
+		lru_evictions += 1;
+	}
+}
+
+// ---- 数据负载（后台纯计算）----
+
+PackedFloat32Array GigantStreamScheduler::_bake_payload(const ChunkKey &p_key,
+		bool p_off_main, double &r_usec) const {
+	const auto t0 = std::chrono::steady_clock::now();
+	PackedFloat32Array out;
+	if (p_key.ring == RING_PHYSICS) {
+		// 65×65 @1 m 静态高度场（纯净宏观地貌；ADR-05 方案 B——物理不含陨坑差分）。
+		const int64_t n = PHYS_CELLS_PER_SIDE + 1;
+		const double ox = (double)(p_key.x * CHUNK_M);
+		const double oz = (double)(p_key.z * CHUNK_M);
+		out.resize(n * n);
+		for (int64_t iz = 0; iz < n; iz++) {
+			for (int64_t ix = 0; ix < n; ix++) {
+				out.set(iz * n + ix, height->sample_world_base(ox + (double)ix, oz + (double)iz));
+			}
+		}
+	} else {
+		// S0/S1/S2 骨架清单：3×3 @32 m 宏高度抽样（阶段 2 第二步替换为城市负载）。
+		const int64_t n = MANIFEST_CELLS_PER_SIDE + 1;
+		const double step = (double)CHUNK_M / (double)MANIFEST_CELLS_PER_SIDE;
+		const double ox = (double)(p_key.x * CHUNK_M);
+		const double oz = (double)(p_key.z * CHUNK_M);
+		out.resize(n * n);
+		for (int64_t iz = 0; iz < n; iz++) {
+			for (int64_t ix = 0; ix < n; ix++) {
+				out.set(iz * n + ix,
+						height->sample_world_base(ox + (double)ix * step, oz + (double)iz * step));
+			}
+		}
+	}
+	r_usec = (double)std::chrono::duration_cast<std::chrono::microseconds>(
+			std::chrono::steady_clock::now() - t0).count();
+	(void)p_off_main; // 上层以 Thread::is_main_thread() 记录证据，此参数仅作审计冗余
+	return out;
+}
+
+// ---- 主线程单帧批量提交（ISS-06）----
+
+void GigantStreamScheduler::_process(double p_delta) {
+	if (!initialized) {
+		return;
+	}
+	_process_commit_batch();
+}
+
+void GigantStreamScheduler::_process_commit_batch() {
+	const auto t0 = std::chrono::steady_clock::now();
+	const bool on_main = Thread::is_main_thread();
+
+	// 1) 待释放节点（主线程批量；queue_free 低成本，不占挂载预算）。
+	int64_t unmounted = 0;
+	while (!pending_unloads.empty()) {
+		StaticBody3D *body = pending_unloads.front();
+		pending_unloads.pop_front();
+		body->queue_free();
+		unmounted += 1;
+	}
+
+	// 2) 挂载预算：单帧最多 max_commits_per_frame 个物理圈节点操作（建形状为重头）；
+	//    S0/S1/S2 清单激活为纯数据挂账，不占节点预算。顺延产物优先（FIFO 公平）。
+	int64_t physics_mounts = 0;
+	int64_t mounted = 0;
+	int64_t physics_mounted_total = 0;
+
+	// 就绪产物一次性取出（互斥窗口最小化）。
+	std::deque<JobResult> drained;
+	{
+		std::unique_lock<std::mutex> rlock(result_mutex);
+		while (!mount_backlog.empty()) {
+			drained.push_back(std::move(mount_backlog.front()));
+			mount_backlog.pop_front();
+		}
+		while (!ready_results.empty()) {
+			drained.push_back(std::move(ready_results.front()));
+			ready_results.pop_front();
+		}
+	}
+
+	for (JobResult &result : drained) {
+		const size_t ring = (size_t)result.key.ring;
+		if (result.key.ring == RING_PHYSICS && physics_mounts >= max_commits_per_frame) {
+			// 预算用尽：顺延下一帧批量提交（保持 in-flight 标记防重复入队）。
+			std::unique_lock<std::mutex> rlock(result_mutex);
+			mount_backlog.push_back(std::move(result));
+			continue;
+		}
+		inflight.erase(result.key); // 在途标记随消费解除（激活或丢弃皆然）
+		if (wanted[ring].find(result.key) == wanted[ring].end()
+				|| active[ring].find(result.key) != active[ring].end()) {
+			// 已出期望集或重复到达（瞬移折返等）→ 丢弃（非权威卸载路径，不入缓存）。
+			discarded_results += 1;
+			continue;
+		}
+		_activate_chunk(result);
+		mounted += 1;
+		if (result.key.ring == RING_PHYSICS) {
+			physics_mounts += 1;
+			physics_mounted_total += 1;
+		}
+	}
+
+	const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(
+			std::chrono::steady_clock::now() - t0).count();
+	commits_total += 1;
+	if (on_main) {
+		commits_on_main += 1;
+	}
+	if (mounted > 0 || unmounted > 0) {
+		batches += 1;
+	}
+	last_commit_mounted = mounted;
+	last_commit_unmounted = unmounted;
+	last_commit_physics_mounted = physics_mounted_total;
+	last_commit_usec = us;
+}
+
+Dictionary GigantStreamScheduler::on_origin_shifted(const Vector3 &p_offset) {
+	Dictionary out;
+	if (!initialized) {
+		out["error"] = "not initialized";
+		return out;
+	}
+	const auto t0 = std::chrono::steady_clock::now();
+	const double ogx = (double)origin_chunk_x * CHUNK_M + origin_off_x - (double)p_offset.x;
+	const double ogz = (double)origin_chunk_z * CHUNK_M + origin_off_z - (double)p_offset.z;
+	origin_chunk_x = floor_div_i64((int64_t)std::floor(ogx), CHUNK_M);
+	origin_chunk_z = floor_div_i64((int64_t)std::floor(ogz), CHUNK_M);
+	origin_off_x = ogx - (double)(origin_chunk_x * CHUNK_M);
+	origin_off_z = ogz - (double)(origin_chunk_z * CHUNK_M);
+	// 已挂载物理区块节点同步平移（主线程；受管节点与 ADR-10 语义一致）。
+	int64_t shifted = 0;
+	for (size_t ring = 0; ring < (size_t)RING_COUNT; ring++) {
+		for (auto &kv : active[ring]) {
+			if (kv.second.body != nullptr) {
+				const Vector3 pos = kv.second.body->get_position();
+				kv.second.body->set_position(pos + p_offset);
+				shifted += 1;
+			}
+		}
+	}
+	const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(
+			std::chrono::steady_clock::now() - t0).count();
+	out["elapsed_usec"] = us;
+	out["shifted_bodies"] = shifted;
+	out["origin_chunk_x"] = origin_chunk_x;
+	out["origin_chunk_z"] = origin_chunk_z;
+	out["origin_offset"] = Vector3((float)origin_off_x, 0.0f, (float)origin_off_z);
+	return out;
+}
+
+// ---- 查询面 ----
+
+Dictionary GigantStreamScheduler::get_ring_stats(int64_t p_ring) const {
+	Dictionary out;
+	ERR_FAIL_COND_V(p_ring < 0 || p_ring >= RING_COUNT, out);
+	const size_t ring = (size_t)p_ring;
+	const char *names[4] = { "physics", "s0_fine_render", "s1_far_lod", "s2_roaming" };
+	out["ring"] = p_ring;
+	out["name"] = String(names[ring]);
+	out["radius_m"] = p_ring == RING_S2 ? ring_radius_m[ring] * giant_scale : ring_radius_m[ring];
+	out["giant_scale"] = giant_scale;
+	out["active_count"] = (int64_t)active[ring].size();
+	out["wanted_count"] = (int64_t)wanted[ring].size();
+	out["loaded_total"] = loaded_total[ring];
+	out["unloaded_total"] = unloaded_total[ring];
+	out["cache_hits"] = ring_cache_hits[ring];
+	out["cache_misses"] = ring_cache_misses[ring];
+	int64_t mounted = 0;
+	for (const auto &kv : active[ring]) {
+		if (kv.second.body != nullptr) {
+			mounted += 1;
+		}
+	}
+	out["mounted_nodes"] = mounted;
+	return out;
+}
+
+Dictionary GigantStreamScheduler::get_chunk_info(int64_t p_ring, int64_t p_chunk_x,
+		int64_t p_chunk_z) const {
+	Dictionary out;
+	ERR_FAIL_COND_V(p_ring < 0 || p_ring >= RING_COUNT, out);
+	ChunkKey key;
+	key.x = p_chunk_x;
+	key.z = p_chunk_z;
+	key.ring = (int32_t)p_ring;
+	const size_t ring = (size_t)p_ring;
+	const auto a = active[ring].find(key);
+	const bool is_active = a != active[ring].end();
+	out["ring"] = p_ring;
+	out["wanted"] = wanted[ring].find(key) != wanted[ring].end();
+	out["active"] = is_active;
+	out["cached"] = lru_map.find(key) != lru_map.end();
+	out["data_size"] = is_active ? (int64_t)a->second.data.size() : 0;
+	out["compute_usec"] = is_active ? a->second.compute_usec : 0.0;
+	out["from_cache"] = is_active ? a->second.from_cache : false;
+	out["has_body"] = is_active && a->second.body != nullptr;
+	out["body_position"] = (is_active && a->second.body != nullptr) ? a->second.body->get_position() : Vector3();
+	return out;
+}
+
+Dictionary GigantStreamScheduler::get_stats() const {
+	Dictionary out;
+	out["threads"] = (int64_t)workers.size();
+	out["lru_cache_max"] = lru_cap;
+	out["lru_cache_size"] = (int64_t)lru_map.size();
+	out["lru_hits"] = lru_hits;
+	out["lru_misses"] = lru_misses;
+	out["lru_evictions"] = lru_evictions;
+	out["tasks_total"] = tasks_total;
+	out["tasks_off_main"] = tasks_off_main;
+	out["commits_total"] = commits_total;
+	out["commits_on_main"] = commits_on_main;
+	out["batches_with_work"] = batches;
+	out["last_commit_mounted"] = last_commit_mounted;
+	out["last_commit_unmounted"] = last_commit_unmounted;
+	out["last_commit_physics_mounted"] = last_commit_physics_mounted;
+	out["last_commit_usec"] = last_commit_usec;
+	out["physics_map_writes"] = physics_map_writes;
+	out["physics_map_overwrites"] = physics_map_overwrites;
+	{
+		std::unique_lock<std::mutex> rlock(result_mutex);
+		out["ready_backlog"] = (int64_t)ready_results.size() + (int64_t)mount_backlog.size();
+	}
+	out["pending_unloads"] = (int64_t)pending_unloads.size();
+	out["pending_jobs"] = pending_jobs.load();
+	out["discarded_results"] = discarded_results;
+	int64_t backlog = 0;
+	{
+		std::unique_lock<std::mutex> rlock(result_mutex);
+		backlog = (int64_t)ready_results.size() + (int64_t)mount_backlog.size();
+	}
+	out["busy"] = pending_jobs.load() > 0 || backlog > 0 || !pending_unloads.empty();
+	out["giant_scale"] = giant_scale;
+	out["recenter_threshold_m"] = recenter_threshold_m;
+	return out;
+}
+
+bool GigantStreamScheduler::_chunk_in_ring(int64_t p_ring, int64_t p_cx, int64_t p_cz) const {
+	// 查询辅助（测试交叉核对）：区块 AABB 到中心的最近距离 ≤ 半径。
+	double radius = ring_radius_m[(size_t)p_ring];
+	if (p_ring == RING_S2) {
+		radius *= giant_scale;
+	}
+	const double x0 = (double)(p_cx * CHUNK_M);
+	const double x1 = x0 + (double)CHUNK_M;
+	const double z0 = (double)(p_cz * CHUNK_M);
+	const double z1 = z0 + (double)CHUNK_M;
+	const double cx_near = center_gx < x0 ? x0 : (center_gx > x1 ? x1 : center_gx);
+	const double cz_near = center_gz < z0 ? z0 : (center_gz > z1 ? z1 : center_gz);
+	const double dx = cx_near - center_gx;
+	const double dz = cz_near - center_gz;
+	return dx * dx + dz * dz <= radius * radius;
+}
+
+void GigantStreamScheduler::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("setup", "profile", "height"), &GigantStreamScheduler::setup);
+	ClassDB::bind_method(D_METHOD("set_center_global", "chunk_x", "chunk_z", "offset"),
+			&GigantStreamScheduler::set_center_global);
+	ClassDB::bind_method(D_METHOD("set_giant_scale", "scale"), &GigantStreamScheduler::set_giant_scale);
+	ClassDB::bind_method(D_METHOD("set_max_commits_per_frame", "max"), &GigantStreamScheduler::set_max_commits_per_frame);
+	ClassDB::bind_method(D_METHOD("set_recenter_threshold_m", "meters"), &GigantStreamScheduler::set_recenter_threshold_m);
+	ClassDB::bind_method(D_METHOD("on_origin_shifted", "offset"), &GigantStreamScheduler::on_origin_shifted);
+	ClassDB::bind_method(D_METHOD("get_ring_stats", "ring"), &GigantStreamScheduler::get_ring_stats);
+	ClassDB::bind_method(D_METHOD("get_chunk_info", "ring", "chunk_x", "chunk_z"), &GigantStreamScheduler::get_chunk_info);
+	ClassDB::bind_method(D_METHOD("get_stats"), &GigantStreamScheduler::get_stats);
+	ClassDB::bind_method(D_METHOD("_chunk_in_ring", "ring", "chunk_x", "chunk_z"),
+			&GigantStreamScheduler::_chunk_in_ring); // 测试交叉核对用
+}

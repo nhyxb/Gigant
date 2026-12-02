@@ -1,0 +1,28 @@
+{
+	"profile_version": 1,
+	"platform": "android",
+	"renderer": "mobile",
+	"background_threads_max": 2,
+	"lru_chunk_cache_max": 192,
+	"rings": {
+		"physics_radius_m": 128.0,
+		"s0_fine_render_radius_m": 1024.0,
+		"s1_far_lod_radius_m": 2048.0,
+		"s2_roaming_base_radius_m": 2048.0
+	},
+	"shadow": {
+		"enabled": true,
+		"max_distance_m": 300.0,
+		"cascades": 2
+	},
+	"fog": {
+		"mode": "distance",
+		"volumetric_enabled": false,
+		"density": 0.008,
+		"max_distance_m": 2400.0
+	},
+	"decals": {
+		"max_on_screen": 32,
+		"near_max_radius_m": 32.0
+	}
+}

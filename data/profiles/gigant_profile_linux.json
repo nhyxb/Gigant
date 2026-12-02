@@ -1,0 +1,28 @@
+{
+	"profile_version": 1,
+	"platform": "linux",
+	"renderer": "forward_plus",
+	"background_threads_max": 4,
+	"lru_chunk_cache_max": 512,
+	"rings": {
+		"physics_radius_m": 256.0,
+		"s0_fine_render_radius_m": 2048.0,
+		"s1_far_lod_radius_m": 8192.0,
+		"s2_roaming_base_radius_m": 4096.0
+	},
+	"shadow": {
+		"enabled": true,
+		"max_distance_m": 768.0,
+		"cascades": 4
+	},
+	"fog": {
+		"mode": "volumetric",
+		"volumetric_enabled": true,
+		"density": 0.006,
+		"max_distance_m": 6000.0
+	},
+	"decals": {
+		"max_on_screen": 256,
+		"near_max_radius_m": 64.0
+	}
+}

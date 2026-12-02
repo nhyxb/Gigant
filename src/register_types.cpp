@@ -10,6 +10,10 @@
 #include "gigant_multimesh.h"
 #include "gigant_noise.h"
 #include "gigant_origin.h"
+#include "gigant_profile.h"
+#include "gigant_stream.h"
+#include "gigant_terrain.h"
+#include "gigant_terrain_height.h"
 #include "gigant_test_node.h"
 
 using namespace godot;
@@ -30,8 +34,15 @@ void initialize_gigant_module(ModuleInitializationLevel p_level) {
 	// 阶段 1 PoC-03 核心模块（ADR-13）：MultiMesh 尾部交换与双向映射，仅 PoC 使用。
 	GDREGISTER_CLASS(GigantMultiMeshPool);
 	// 阶段 1 PoC-04 核心模块（ADR-14 §2）：2.5D Clipmap 地形（网格/高度瓦片/CraterStamp/重索引），
-	// 仅 PoC 使用，不构成正式地形系统 API。
+	// 仅 PoC 使用，不构成正式地形系统 API（ADR-15 §5.1：正式系统为 GigantTerrain，PoC 类存档并存）。
 	GDREGISTER_CLASS(GigantClipmapTerrain);
+	// 阶段 2 第一步（ADR-15）：双端质量 Profile、权威宏观高度函数、正式 toroidal Clipmap 地形、
+	// 四套加载半径调度骨架 + LRU 区块缓存 + 极小物理圈静态高度场流式（ADR-05 方案 B）。
+	// 不注册任何玩法系统（对齐 AGENTS.md §4）。
+	GDREGISTER_CLASS(GigantQualityProfile);
+	GDREGISTER_CLASS(GigantTerrainHeight);
+	GDREGISTER_CLASS(GigantTerrain);
+	GDREGISTER_CLASS(GigantStreamScheduler);
 }
 
 void uninitialize_gigant_module(ModuleInitializationLevel p_level) {

@@ -28,16 +28,30 @@ R32F VTF 顶点位移，验证 H2；排期与实施见 [ADR-14](docs/adr/ADR-14-
 - **PoC-04 PASS（①–⑤ 全过）** → H2 **验证通过**关闭，ADR-06 方案 A（自研 2.5D Clipmap）
   进入正式地形系统立项（验收更新见 [ADR-06 §7](docs/adr/ADR-06-2.5d-terrain-route.md)）。
 
-**准入阶段 2**。阶段 2 立项必须承接的两项工程输入：
+**阶段 2 第一步已完成（2026-12-03，[ADR-15](docs/adr/ADR-15-stage2-profiles-rings-terrain.md)）**：
+双端质量 Profile、四套加载半径调度骨架与正式 Toroidal 2.5D Clipmap 真起伏地形落地：
 
-1. **Clipmap 须改为 toroidal 环形增量更新**：PoC-04 真机实测相机跨 64 m 瓦片全量重索引
-   24.825 ms（信息项，从不在红线内），正式地形系统只重算暴露的 L 形区域
-   （ADR-06 §7 / ADR-14 §6）；
-2. **外部非开源美术素材一律走 `.gitignore` 隔离 + 白模回退**：此类素材不入库，仓库内
-   保留白模（whitebox）回退资产，保证仓库自克隆即可双端构建运行。
+1. **双端质量 Profile**（`data/profiles/gigant_profile_{linux,android}.json` + C++
+   `GigantQualityProfile`）：后台线程数上限 / LRU 区块缓存上限 / 四套加载半径 /
+   阴影·雾效·贴花预算参数，含字段完整性与值域校验（Linux Forward+ 体积雾长距阴影、
+   Android Mobile 距离雾 250–400 m 短距阴影、严控同屏 Decal）；
+2. **四套加载半径调度骨架**（C++ `GigantStreamScheduler`）：极小物理圈 128–256 m /
+   S0 精细渲染圈 / S1 远景圈 2–8 km / S2 动态漫游圈（`giant_scale` 缩放入口）+ 全局 LRU
+   区块缓存；**ISS-06 工程化承载**——`std::thread` 线程池只做纯数据计算（零 SceneTree
+   引用），产物经互斥队列由主线程 `_process` 单帧批量挂载/提交（`max_commits_per_frame` 预算）；
+3. **正式 Toroidal 2.5D Clipmap 地形**（C++ `GigantTerrain` + `GigantTerrainHeight`
+   权威高度函数 + [assets/shaders/gigant_terrain_clipmap.gdshader]）：toroidal 存储
+   （槽位 = 世界格点 mod 129）增量滚动，相机跨 64 m 区块只重算暴露带（Linux headless 实测
+   3.4 ms vs 全量重索引 26.6 ms，比值 ~0.13；PoC-04 真机 24.825 ms 信息项为设计输入）；
+   多层真起伏宏观地貌（8/32 m 缓起伏 + 256 m 丘陵台地 + 512 m 河谷浅滩 + 2048 m 远景山脊
+   0–250 m 距离门控），与 `GigantFloatingOrigin` 平移零重索引联动；shader 严格 Mobile 基线
+   （mediump 安全整数 UV 路径 + filter_nearest），预留 4 层地表/路网/CraterStamp 着色扩展通道；
+4. **极小物理圈静态高度场流式**（ADR-05 方案 B）：128–256 m 圈内逐 64 m 区块
+   `HeightMapShape3D`（65×65 @1 m）加载期一次写入、运行时零覆写，卸载即释放、重进走 LRU；
+5. 外部非开源美术目录 `assets/external/` 与临时日志纳入 `.gitignore`（白模回退保留）。
 
-仍未实现任何正式游戏玩法（对齐 AGENTS.md §4 阶段纪律）；阶段 2 功能代码另行立项排期
-（先更新决策记录，再动代码）。
+**不包含**阶段 2 第二步的五层城市建筑生成与阶段 3 的角色玩法（对齐 AGENTS.md §4
+阶段纪律）；后续步骤另行立项排期（先更新决策记录，再动代码）。
 
 | 组件 | 版本基线 |
 | :-- | :-- |
@@ -54,16 +68,19 @@ Gigant/
 ├── gigant.gdextension              # 扩展清单：entry_symbol=gigant_library_init, compatibility_minimum=4.7
 ├── export_presets.cfg              # 导出预设：Linux + Android（arm64 / 横屏锁定，ADR-04）
 ├── project.godot                   # 引擎工程配置（Forward+ / Mobile / Jolt / ETC2-ASTC / 横屏）
-├── src/                            # C++ GDExtension 源码（冒烟节点 + 阶段 1 基础设施 + PoC 热路径）
+├── src/                            # C++ GDExtension 源码（冒烟节点 + 阶段 1 基础设施 + PoC 热路径 + 阶段 2 系统）
 │   ├── register_types.{h,cpp}      #   模块初始化与入口符号
 │   ├── gigant_test_node.{h,cpp}    #   最小测试节点：调用、属性、信号、SceneTree 读取
 │   ├── gigant_grid/noise/origin/input.{h,cpp}   # 阶段 1 基础设施（ADR-08 ~ ADR-11）
-│   └── gigant_multimesh/clipmap.{h,cpp}         # PoC-03 / PoC-04 热路径模块（ADR-13 / ADR-14）
+│   ├── gigant_multimesh/clipmap.{h,cpp}         # PoC-03 / PoC-04 热路径模块（ADR-13 / ADR-14；PoC 存档并存）
+│   └── gigant_profile/terrain_height/terrain/stream.{h,cpp}  # 阶段 2 第一步（ADR-15：Profile / 权威高度 / toroidal 地形 / 四半径调度）
+├── data/profiles/                  # 双端质量 Profile JSON（Linux Forward+ / Android Mobile，ADR-15 §2）
+├── assets/shaders/                 # 正式地形 shader（Mobile 基线，ADR-15 §5.4）
 ├── scripts/main/main.gd            # 主场景胶水：仅调用 C++ 冒烟节点，无玩法逻辑
 ├── scenes/main/main.tscn           # 主场景：Main(Node3D) + CppProbe(GigantTestNode)
-├── tests/smoke/gigant_smoke_test.gd# headless 冒烟断言（退出码 0/1；共 5 项，见 tests/smoke/）
+├── tests/smoke/                    # headless 冒烟断言（退出码 0/1；共 8 项：5 项阶段 1 + profile/terrain/stream 阶段 2）
 ├── tests/pocs/                     # 阶段 1 PoC-01~04（入口 UI / 基准 / 可视模式 + 真机验收数据，见 tests/pocs/README.md）
-├── docs/adr/                       # 决策记录（ADR-05 终裁 + ADR-06 ~ ADR-14；不改动已冻结的评审文档）
+├── docs/adr/                       # 决策记录（ADR-05 终裁 + ADR-06 ~ ADR-15；不改动已冻结的评审文档）
 ├── thirdparty/godot-cpp            # git submodule（固定提交）
 └── bin/                            # 构建产物（gitignore）：libgigant.<platform>.<target>.<arch>.so
 ```

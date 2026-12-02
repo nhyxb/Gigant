@@ -1,0 +1,221 @@
+#ifndef GIGANT_STREAM_H
+#define GIGANT_STREAM_H
+
+#include <godot_cpp/classes/node.hpp>
+#include <godot_cpp/classes/static_body3d.hpp>
+#include <godot_cpp/variant/dictionary.hpp>
+#include <godot_cpp/variant/packed_float32_array.hpp>
+#include <godot_cpp/variant/vector3.hpp>
+
+#include "gigant_profile.h"
+#include "gigant_terrain_height.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <list>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace godot {
+
+/// 四套独立加载半径调度骨架 + LRU 区块缓存（ADR-15 §3；设计文档 §三.1）：
+///
+///   * RING_PHYSICS（极小物理圈 128–256 m）：区块负载 = 65×65 @1 m 静态高度场 →
+///     主线程挂载 StaticBody3D + HeightMapShape3D（map_data 载入时一次写入，
+///     运行时零覆写——ADR-05 方案 B）；
+///   * RING_S0（精细渲染圈）：确定性轻量清单负载（宏高度抽样），阶段 2 第二步
+///     替换为分组 MultiMesh 城市负载；
+///   * RING_S1（远景 LOD 圈 2–8 km）：同 S0 清单负载，无物理节点；
+///   * RING_S2（动态漫游圈）：半径 = base × giant_scale（阶段 3 巨人体型档位入口）。
+///
+/// ISS-06 工程化承载（ADR-15 §3.4，设计文档 §三.1 原文纪律）：
+///   * 后台线程池（std::thread，线程数 = Profile background_threads_max）只做纯数据计算，
+///     任务不持有任何 Node/SceneTree 引用（结构性保证），并记录 ran_off_main 供断言；
+///   * 计算产物经互斥队列由主线程 _process 单帧批量提交（挂载/卸载受
+///     max_commits_per_frame 预算约束），提交路径断言 Thread::is_main_thread()。
+///
+/// 区块进出合同：期望集判定 = 区块 AABB 到圈中心（精确全局位置）的最近距离 ≤ 半径；
+/// 中心移动 ≥ recenter_threshold_m（默认 8 m）或半径变化时重算差分。
+class GigantStreamScheduler : public Node {
+	GDCLASS(GigantStreamScheduler, Node)
+
+public:
+	static constexpr int64_t RING_PHYSICS = 0;
+	static constexpr int64_t RING_S0 = 1;
+	static constexpr int64_t RING_S1 = 2;
+	static constexpr int64_t RING_S2 = 3;
+	static constexpr int64_t RING_COUNT = 4;
+	static constexpr int64_t PHYS_CELLS_PER_SIDE = 64; ///< 65×65 @1 m（与 PoC-01/Jolt 压测口径一致）
+	static constexpr int64_t MANIFEST_CELLS_PER_SIDE = 2; ///< S0/S1/S2 清单：3×3 @32 m 抽样
+
+	GigantStreamScheduler();
+	~GigantStreamScheduler() override;
+
+	/// 以质量 Profile + 共享高度权威源初始化（线程池启动；只可调用一次）。
+	bool setup(const Ref<GigantQualityProfile> &p_profile, const Ref<GigantTerrainHeight> &p_height);
+
+	/// 每帧传入参考点（主角/相机）全局位置（ADR-08 标准形）。
+	void set_center_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset);
+
+	/// S2 动态漫游圈缩放（阶段 3 巨人体型档位入口；本步只落半径缩放语义）。
+	void set_giant_scale(double p_scale);
+
+	/// 主线程单帧批量提交的节点操作预算（挂载 + 释放；默认 16）。
+	void set_max_commits_per_frame(int64_t p_max);
+
+	/// 中心移动多少米以上才重算期望集差分（默认 8 m；更小移动为稳态 no-op）。
+	void set_recenter_threshold_m(double p_meters);
+
+	/// GigantFloatingOrigin.origin_shifted(offset) 联动：origin 全局 −= offset，
+	/// 全部已挂载物理区块节点位置 += offset（主线程批量）。
+	Dictionary on_origin_shifted(const Vector3 &p_offset);
+
+	/// 单圈统计：{ ring, name, radius_m, active_count, wanted_count, loaded_total,
+	/// unloaded_total, cache_hits, cache_misses, cache_evictions, mounted_nodes }。
+	Dictionary get_ring_stats(int64_t p_ring) const;
+
+	/// 单区块状态：{ ring, active, wanted, cached, data_size, compute_usec, from_cache,
+	/// has_body, body_position }。
+	Dictionary get_chunk_info(int64_t p_ring, int64_t p_chunk_x, int64_t p_chunk_z) const;
+
+	/// 全局统计（ISS-06 证据与 LRU 断言）：{ threads, lru_cache_max, lru_cache_size,
+	/// lru_hits, lru_misses, lru_evictions, tasks_total, tasks_off_main,
+	/// commits_total, commits_on_main, batches, last_commit_mounted,
+	/// last_commit_unmounted, last_commit_usec, physics_map_writes,
+	/// physics_map_overwrites, pending_jobs, ready_backlog, pending_unloads, busy }。
+	Dictionary get_stats() const;
+
+	// 虚函数覆写公开声明：godot-cpp 的 register_virtuals 需可访问（见 gigant_input.h 同例）。
+	void _process(double p_delta) override;
+
+	static void _bind_methods();
+
+private:
+	struct ChunkKey {
+		int64_t x = 0;
+		int64_t z = 0;
+		int32_t ring = 0;
+		bool operator==(const ChunkKey &o) const { return x == o.x && z == o.z && ring == o.ring; }
+	};
+	struct ChunkKeyHash {
+		size_t operator()(const ChunkKey &k) const {
+			// 2 的幂混合：确定性、无碰撞放大（测试比对逐块精确性）。
+			const uint64_t h = (uint64_t)(uint32_t)k.ring * 0x9E3779B97F4A7C15ULL
+					^ ((uint64_t)k.x * 0xBF58476D1CE4E5B9ULL)
+					^ ((uint64_t)k.z * 0x94D049BB133111EBULL);
+			return (size_t)(h * 0x165667B19E3779F9ULL >> 32);
+		}
+	};
+
+	struct ActiveChunk {
+		PackedFloat32Array data;
+		double compute_usec = 0.0;
+		bool from_cache = false;
+		bool ran_off_main = false; ///< 负载烘焙的线程证据（进缓存保留，ISS-06 断言链）
+		StaticBody3D *body = nullptr; // 仅 RING_PHYSICS
+	};
+
+	struct CacheEntry {
+		PackedFloat32Array data;
+		double compute_usec = 0.0;
+		bool ran_off_main = false;
+		std::list<ChunkKey>::iterator lru_it;
+	};
+
+	struct JobResult {
+		ChunkKey key;
+		PackedFloat32Array data;
+		double compute_usec = 0.0;
+		bool ran_off_main = false;
+		bool from_cache = false;
+	};
+
+	// ---- 线程池（纯数据计算；无 SceneTree 引用）----
+	std::vector<std::thread> workers;
+	std::deque<std::function<void()>> job_queue;
+	std::mutex job_mutex;
+	std::condition_variable job_cv;
+	std::atomic<bool> pool_stop{ false };
+	std::atomic<int64_t> pending_jobs{ 0 };
+
+	mutable std::mutex result_mutex;
+	std::deque<JobResult> ready_results; ///< 后台产物队列（主线程单帧批量消费）
+	std::deque<JobResult> mount_backlog; ///< 超出单帧预算的待挂载产物（主线程侧）
+
+	void _worker_loop();
+	void _enqueue_chunk_job(const ChunkKey &p_key);
+	void _stop_pool();
+
+	// ---- 圈状态 ----
+	double ring_radius_m[4] = { 0.0, 0.0, 0.0, 0.0 };
+	double giant_scale = 1.0;
+	std::unordered_map<ChunkKey, ActiveChunk, ChunkKeyHash> active[4];
+	std::unordered_set<ChunkKey, ChunkKeyHash> wanted[4];
+	std::unordered_set<ChunkKey, ChunkKeyHash> inflight; ///< 已入队（后台任务或待提交缓存命中）防重复
+	std::deque<StaticBody3D *> pending_unloads;
+
+	// ---- LRU 缓存 ----
+	int64_t lru_cap = 0;
+	std::list<ChunkKey> lru_order; ///< front = 最近使用
+	std::unordered_map<ChunkKey, CacheEntry, ChunkKeyHash> lru_map;
+	int64_t lru_hits = 0;
+	int64_t lru_misses = 0;
+	int64_t lru_evictions = 0;
+	void _cache_put(const ChunkKey &p_key, const PackedFloat32Array &p_data,
+			double p_usec, bool p_off_main);
+	bool _cache_touch(const ChunkKey &p_key, JobResult &r_out);
+	void _cache_evict_to_cap();
+
+	// ---- 中心与原点 ----
+	double center_gx = 0.0;
+	double center_gz = 0.0;
+	bool center_set = false;
+	double recenter_threshold_m = 8.0;
+	int64_t origin_chunk_x = 0;
+	int64_t origin_chunk_z = 0;
+	double origin_off_x = 0.0;
+	double origin_off_z = 0.0;
+	bool dirty = true; ///< 首帧或半径/缩放变化后强制重算期望集
+
+	// ---- 主线程批量提交 ----
+	int64_t max_commits_per_frame = 16;
+	Node *ring_root = nullptr; ///< 物理圈容器（本节点子级）
+	int64_t commits_total = 0;
+	int64_t commits_on_main = 0;
+	int64_t batches = 0;
+	int64_t last_commit_mounted = 0;
+	int64_t last_commit_unmounted = 0;
+	int64_t last_commit_physics_mounted = 0;
+	int64_t last_commit_usec = 0;
+	int64_t tasks_total = 0;
+	int64_t tasks_off_main = 0;
+	int64_t physics_map_writes = 0; ///< 载入时一次性写入计数（每区块恰 1 次）
+	int64_t physics_map_overwrites = 0; ///< 运行时覆写计数（必须恒 0，ADR-05）
+
+	// ---- 内部 ----
+	bool initialized = false;
+	Ref<GigantTerrainHeight> height; ///< 共享高度权威源（后台线程只读采样）
+	int64_t loaded_total[4] = { 0, 0, 0, 0 };
+	int64_t unloaded_total[4] = { 0, 0, 0, 0 };
+	int64_t ring_cache_hits[4] = { 0, 0, 0, 0 };
+	int64_t ring_cache_misses[4] = { 0, 0, 0, 0 };
+	int64_t discarded_results = 0;
+
+	void _recompute_wanted_sets();
+	void _diff_ring(int64_t p_ring);
+	void _activate_chunk(const JobResult &p_result);
+	void _deactivate_chunk(const ChunkKey &p_key);
+	void _process_commit_batch();
+	PackedFloat32Array _bake_payload(const ChunkKey &p_key, bool p_off_main, double &r_usec) const;
+	bool _chunk_in_ring(int64_t p_ring, int64_t p_cx, int64_t p_cz) const;
+};
+
+} // namespace godot
+
+#endif // GIGANT_STREAM_H

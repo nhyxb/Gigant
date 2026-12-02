@@ -12,6 +12,11 @@
 using namespace godot;
 
 bool GigantMultiMeshPool::attach(const Ref<MultiMesh> &p_multimesh, int64_t p_capacity) {
+	return attach_with_colors(p_multimesh, p_capacity, false);
+}
+
+bool GigantMultiMeshPool::attach_with_colors(const Ref<MultiMesh> &p_multimesh, int64_t p_capacity,
+		bool p_use_colors) {
 	ERR_FAIL_COND_V_MSG(p_multimesh.is_null(), false, "GigantMultiMeshPool: multimesh must not be null.");
 	ERR_FAIL_COND_V_MSG(p_capacity <= 0 || p_capacity > INT32_MAX, false,
 			"GigantMultiMeshPool: capacity must be in (0, INT32_MAX].");
@@ -21,10 +26,12 @@ bool GigantMultiMeshPool::attach(const Ref<MultiMesh> &p_multimesh, int64_t p_ca
 
 	multimesh = p_multimesh;
 	capacity = static_cast<int32_t>(p_capacity);
+	use_colors = p_use_colors;
 
 	// 缓冲一次性分配：此后 instance_count 不再变化（ADR-13 §3），
 	// 初始分配不计入 buffer_uploads（该计数只统计 set_buffer 整缓冲重传，恒为 0）。
 	multimesh->set_transform_format(MultiMesh::TRANSFORM_3D);
+	multimesh->set_use_colors(use_colors);
 	multimesh->set_instance_count(capacity);
 	multimesh->set_visible_instance_count(0);
 	allocations++;
@@ -40,6 +47,11 @@ int64_t GigantMultiMeshPool::get_active_count() const {
 }
 
 bool GigantMultiMeshPool::add_instance(int64_t p_logical_id, const Transform3D &p_transform) {
+	return add_instance_colored(p_logical_id, p_transform, Color(1.0f, 1.0f, 1.0f, 1.0f));
+}
+
+bool GigantMultiMeshPool::add_instance_colored(int64_t p_logical_id, const Transform3D &p_transform,
+		const Color &p_color) {
 	ERR_FAIL_COND_V_MSG(multimesh.is_null(), false, "GigantMultiMeshPool: not attached.");
 	ERR_FAIL_COND_V_MSG(active >= capacity, false, "GigantMultiMeshPool: capacity exceeded.");
 	ERR_FAIL_COND_V_MSG(index_of_id.has(p_logical_id), false,
@@ -49,6 +61,10 @@ bool GigantMultiMeshPool::add_instance(int64_t p_logical_id, const Transform3D &
 	index_of_id.insert(p_logical_id, index);
 	id_at_index.push_back(p_logical_id);
 	transform_at_index.push_back(p_transform);
+	if (use_colors) {
+		color_at_index.push_back(p_color);
+		multimesh->set_instance_color(index, p_color);
+	}
 	active++;
 
 	// 填充写入走单实例接口（与移除同一路径；从不调用 set_buffer）。
@@ -70,6 +86,11 @@ void GigantMultiMeshPool::_remove_mapped(int64_t p_logical_id, int32_t p_index) 
 
 		multimesh->set_instance_transform(p_index, tail_transform);
 		transform_updates++;
+		if (use_colors) {
+			const Color tail_color = color_at_index[tail];
+			multimesh->set_instance_color(p_index, tail_color);
+			color_at_index[p_index] = tail_color;
+		}
 
 		id_at_index[p_index] = tail_id;
 		transform_at_index[p_index] = tail_transform;
@@ -80,6 +101,9 @@ void GigantMultiMeshPool::_remove_mapped(int64_t p_logical_id, int32_t p_index) 
 	index_of_id.erase(p_logical_id);
 	id_at_index.pop_back();
 	transform_at_index.pop_back();
+	if (use_colors) {
+		color_at_index.pop_back();
+	}
 	active--;
 
 	multimesh->set_visible_instance_count(active);
@@ -221,10 +245,24 @@ Dictionary GigantMultiMeshPool::get_metrics() const {
 	return out;
 }
 
+int64_t GigantMultiMeshPool::shift_all_transforms(const Vector3 &p_offset) {
+	if (multimesh.is_null() || active == 0) {
+		return 0;
+	}
+	for (int32_t i = 0; i < active; i++) {
+		transform_at_index[(size_t)i].origin += p_offset;
+		multimesh->set_instance_transform(i, transform_at_index[(size_t)i]);
+	}
+	transform_updates += active;
+	return active;
+}
+
 void GigantMultiMeshPool::clear() {
 	index_of_id.clear();
 	id_at_index.clear();
 	transform_at_index.clear();
+	color_at_index.clear();
+	use_colors = false;
 	active = 0;
 	capacity = 0;
 	multimesh.unref();
@@ -236,6 +274,7 @@ void GigantMultiMeshPool::reset() {
 	index_of_id.clear();
 	id_at_index.clear();
 	transform_at_index.clear();
+	color_at_index.clear();
 	active = 0;
 	multimesh->set_visible_instance_count(0);
 	visible_count_updates++;
@@ -243,12 +282,18 @@ void GigantMultiMeshPool::reset() {
 
 void GigantMultiMeshPool::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("attach", "multimesh", "capacity"), &GigantMultiMeshPool::attach);
+	ClassDB::bind_method(D_METHOD("attach_with_colors", "multimesh", "capacity", "use_colors"),
+			&GigantMultiMeshPool::attach_with_colors);
 	ClassDB::bind_method(D_METHOD("get_capacity"), &GigantMultiMeshPool::get_capacity);
 	ClassDB::bind_method(D_METHOD("get_active_count"), &GigantMultiMeshPool::get_active_count);
 	ClassDB::bind_method(D_METHOD("add_instance", "logical_id", "transform"),
 			&GigantMultiMeshPool::add_instance);
+	ClassDB::bind_method(D_METHOD("add_instance_colored", "logical_id", "transform", "color"),
+			&GigantMultiMeshPool::add_instance_colored);
 	ClassDB::bind_method(D_METHOD("remove_instance", "logical_id"), &GigantMultiMeshPool::remove_instance);
 	ClassDB::bind_method(D_METHOD("remove_batch", "logical_ids"), &GigantMultiMeshPool::remove_batch);
+	ClassDB::bind_method(D_METHOD("shift_all_transforms", "offset"),
+			&GigantMultiMeshPool::shift_all_transforms);
 	ClassDB::bind_method(D_METHOD("get_instance_index", "logical_id"),
 			&GigantMultiMeshPool::get_instance_index);
 	ClassDB::bind_method(D_METHOD("get_logical_id_at", "index"), &GigantMultiMeshPool::get_logical_id_at);

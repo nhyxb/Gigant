@@ -8,17 +8,21 @@
 #include <godot_cpp/classes/shader.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/templates/vector.hpp>
+#include <godot_cpp/variant/color.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
+#include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
 #include <godot_cpp/variant/vector2.hpp>
 #include <godot_cpp/variant/vector3.hpp>
+#include <godot_cpp/variant/vector4.hpp>
 
 #include "gigant_terrain_height.h"
 
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace godot {
@@ -79,6 +83,22 @@ public:
 	/// 清空陨坑并全量重算（重置基准）。返回 { elapsed_usec, levels }。
 	Dictionary reset_heights();
 
+	// ---- 地表控制与 u_layer3_control 路网/城市/浅滩写入（ADR-16 §9 / ADR-17 §4）----
+	/// 开启或关闭地表控制渲染（同步更新全部层级 u_layer3_control；开启时全量刷新当前窗口遮罩）。
+	void enable_surface_control(bool p_enabled);
+	bool is_surface_control_enabled() const;
+	/// 写入某 64 m 区块的 16×16 @4 m 路网权重与城市硬化权重，按 toroidal 槽位覆写覆盖层级。
+	bool set_chunk_surface_control(int64_t p_chunk_x, int64_t p_chunk_z,
+			const PackedFloat32Array &p_surface_16x16, float p_urban_weight, bool p_flush_now = false);
+	/// 清除某 64 m 区块的路网与硬化权重（保留河道），用于流式卸载时回收。
+	void clear_chunk_surface_control(int64_t p_chunk_x, int64_t p_chunk_z, bool p_flush_now = false);
+	/// 批量提交脏地表遮罩纹理到 GPU（返回本次更新的层级数）。
+	int64_t flush_surface_control();
+	/// 读取某级 toroidal 槽位现值（RGBA8 归一化 Color；测试断言用）。
+	Color read_surface_slot(int64_t p_level, int64_t p_slot_x, int64_t p_slot_z) const;
+	/// 读取某级 u_layer3_control uniform（测试断言用）。
+	Vector4 get_layer3_control(int64_t p_level) const;
+
 	/// 渲染层真值采样（含陨坑；与 GigantTerrainHeight.sample_global 同源）。
 	float sample_height_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset) const;
 
@@ -114,9 +134,33 @@ private:
 	std::vector<Ref<ImageTexture>> textures; ///< R32F 129×129
 	std::vector<Ref<Image>> images; ///< 最近发布载体
 	std::vector<std::vector<float>> tile; ///< CPU 权威纹素数据（torus 存储，129×129/级）
+	std::vector<Ref<ImageTexture>> surface_textures; ///< RGBA8 129×129 地表控制遮罩
+	std::vector<Ref<Image>> surface_images;
+	std::vector<std::vector<uint8_t>> surface_tile; ///< 129×129×4（R路网/G城市/B河道/A保留）
+	std::vector<bool> surface_dirty;
 	std::vector<MeshInstance3D *> nodes; ///< 层级节点（场景树持有）
 	std::vector<Ref<ShaderMaterial>> materials;
 	std::vector<Ref<ArrayMesh>> meshes;
+
+	struct SurfaceChunkKey {
+		int64_t x = 0;
+		int64_t z = 0;
+		bool operator==(const SurfaceChunkKey &o) const { return x == o.x && z == o.z; }
+	};
+	struct SurfaceChunkKeyHash {
+		size_t operator()(const SurfaceChunkKey &k) const {
+			const uint64_t h = ((uint64_t)k.x * 0xBF58476D1CE4E5B9ULL)
+					^ ((uint64_t)k.z * 0x94D049BB133111EBULL);
+			return (size_t)(h ^ (h >> 32));
+		}
+	};
+	struct SurfaceChunkData {
+		PackedFloat32Array road; ///< 256 个 float（16×16 @4 m）
+		float urban_weight = 0.0f;
+	};
+	std::unordered_map<SurfaceChunkKey, SurfaceChunkData, SurfaceChunkKeyHash> surface_chunks;
+	bool surface_control_enabled = false;
+	int64_t surface_flushes = 0;
 
 	Ref<GigantTerrainHeight> height;
 
@@ -152,6 +196,10 @@ private:
 	void _build_level(int64_t p_level, const Ref<Shader> &p_shader);
 	void _full_regen_level(int64_t p_level); ///< 全量重算 + 发布
 	void _publish_tile(int64_t p_level); ///< tile → Image → ImageTexture.update
+	void _publish_surface_tile(int64_t p_level); ///< surface_tile → Image → ImageTexture.update
+	void _eval_surface_cell(int64_t p_level, int64_t p_wx_cell, int64_t p_wz_cell, uint8_t *r_rgba) const;
+	void _full_regen_surface_level(int64_t p_level);
+	void _stamp_chunk_to_surface_tiles(int64_t p_chunk_x, int64_t p_chunk_z);
 	void _update_node_position(int64_t p_level);
 	void _update_wrap_uniform(int64_t p_level);
 	Vector3 _window_center_local(int64_t p_level) const; ///< 窗口中心 Godot 局部坐标

@@ -1,9 +1,66 @@
-[gd_scene load_steps=2 format=3]
+[gd_scene format=3]
 
 [ext_resource type="Script" path="res://scripts/main/main.gd" id="1_main"]
+[ext_resource type="Script" path="res://scripts/world/gigant_sandbox_world.gd" id="2_world"]
+[ext_resource type="Script" path="res://scripts/characters/gigant_giant_actor.gd" id="3_giant"]
+[ext_resource type="Script" path="res://scripts/main/gigant_round_ui.gd" id="4_ui"]
+
+[sub_resource type="CapsuleShape3D" id="CapsuleShape3D_human"]
+radius = 0.27
+height = 1.8
+
+[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_human"]
+albedo_color = Color(0.88, 0.46, 0.13, 1)
+roughness = 0.88
+
+[sub_resource type="CapsuleMesh" id="CapsuleMesh_human"]
+material = SubResource("StandardMaterial3D_human")
+radius = 0.27
+height = 1.8
+radial_segments = 12
+rings = 4
 
 [node name="Main" type="Node3D"]
 script = ExtResource("1_main")
 
-[node name="CppProbe" type="GigantTestNode" parent="."]
-probe_label = "main-scene"
+[node name="World" type="Node3D" parent="."]
+script = ExtResource("2_world")
+
+[node name="Environment" type="WorldEnvironment" parent="World"]
+
+[node name="Sun" type="DirectionalLight3D" parent="World"]
+
+[node name="Terrain" type="GigantTerrain" parent="World"]
+
+[node name="CityRenderer" type="GigantCityRenderer" parent="World"]
+
+[node name="Stream" type="GigantStreamScheduler" parent="World"]
+
+[node name="FloatingOrigin" type="GigantFloatingOrigin" parent="World"]
+
+[node name="Giant" type="Node3D" parent="."]
+script = ExtResource("3_giant")
+
+[node name="Human" type="CharacterBody3D" parent="."]
+collision_layer = 0
+collision_mask = 1
+floor_snap_length = 0.36
+floor_max_angle = 0.67
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="Human"]
+position = Vector3(0, 0.9, 0)
+shape = SubResource("CapsuleShape3D_human")
+
+[node name="HumanMesh" type="MeshInstance3D" parent="Human"]
+position = Vector3(0, 0.9, 0)
+mesh = SubResource("CapsuleMesh_human")
+
+[node name="Camera" type="Camera3D" parent="."]
+current = true
+near = 0.3
+far = 9500.0
+
+[node name="Input" type="GigantInputNode" parent="."]
+
+[node name="HUD" type="CanvasLayer" parent="."]
+script = ExtResource("4_ui")

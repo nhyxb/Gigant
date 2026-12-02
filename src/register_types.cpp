@@ -5,7 +5,10 @@
 #include <godot_cpp/godot.hpp>
 
 #include "gigant_city.h"
+#include "gigant_city_renderer.h"
 #include "gigant_clipmap.h"
+#include "gigant_foot_ik.h"
+#include "gigant_giant.h"
 #include "gigant_grid.h"
 #include "gigant_input.h"
 #include "gigant_multimesh.h"
@@ -47,6 +50,10 @@ void initialize_gigant_module(ModuleInitializationLevel p_level) {
 	// 阶段 2 第二步（ADR-16）：L1 纯 C++ 五层确定性城市生成与永久建筑 ID
 	//（零场景树节点依赖；消费 GigantTerrainHeight 权威高度；经调度器后台线程安全调用）。
 	GDREGISTER_CLASS(GigantCityGenerator);
+	// 阶段 2 第三步（ADR-17）：分组 MultiMesh 城市渲染与 S0/S1/桥梁/浮动原点管理器。
+	GDREGISTER_CLASS(GigantCityRenderer);
+	GDREGISTER_CLASS(GigantGiantSimulation);
+	GDREGISTER_CLASS(GigantFootIK);
 }
 
 void uninitialize_gigant_module(ModuleInitializationLevel p_level) {

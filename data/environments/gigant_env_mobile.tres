@@ -1,0 +1,29 @@
+[gd_resource type="Environment" load_steps=3 format=3]
+
+[sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_mob"]
+sky_top_color = Color(0.32, 0.55, 0.84, 1)
+sky_horizon_color = Color(0.74, 0.84, 0.92, 1)
+ground_bottom_color = Color(0.24, 0.28, 0.24, 1)
+ground_horizon_color = Color(0.68, 0.76, 0.82, 1)
+sun_angle_max = 28.0
+
+[sub_resource type="Sky" id="Sky_mob"]
+sky_material = SubResource("ProceduralSkyMaterial_mob")
+
+[resource]
+background_mode = 2
+sky = SubResource("Sky_mob")
+ambient_light_source = 3
+ambient_light_energy = 0.45
+tonemap_mode = 2
+tonemap_exposure = 0.95
+fog_enabled = true
+fog_mode = 1
+fog_light_color = Color(0.74, 0.83, 0.91, 1)
+fog_light_energy = 0.9
+fog_sun_scatter = 0.15
+fog_density = 1.0
+fog_sky_affect = 0.35
+fog_depth_begin = 260.0
+fog_depth_end = 2300.0
+volumetric_fog_enabled = false

@@ -6,6 +6,7 @@
 #include <godot_cpp/core/error_macros.hpp>
 #include <godot_cpp/core/math.hpp>
 
+#include <algorithm>
 #include <cmath>
 
 using namespace godot;
@@ -837,6 +838,70 @@ Dictionary GigantCityGenerator::find_city_near(int64_t p_chunk_x, int64_t p_chun
 		out["chunk_z"] = floor_div_i64(best_anchor.az, CHUNK_M);
 	}
 	return out;
+}
+
+std::vector<GigantCityGenerator::RoamingHint> GigantCityGenerator::roaming_hints(
+		double p_center_x, double p_center_z, double p_radius, double p_giant_x, double p_giant_z) const {
+	std::vector<RoamingHint> hints;
+	if (!initialized) {
+		return hints;
+	}
+
+	// Both endpoint cells of a straight segment crossing the circle are in or next
+	// to the cells intersecting it, since a corridor joins immediate neighbours.
+	const int64_t min_x = (int64_t)std::floor((p_center_x - p_radius) / L1_CELL_M) - 1;
+	const int64_t max_x = (int64_t)std::floor((p_center_x + p_radius) / L1_CELL_M) + 1;
+	const int64_t min_z = (int64_t)std::floor((p_center_z - p_radius) / L1_CELL_M) - 1;
+	const int64_t max_z = (int64_t)std::floor((p_center_z + p_radius) / L1_CELL_M) + 1;
+	std::vector<CityAnchor> cities;
+	const double radius_squared = p_radius * p_radius;
+	for (int64_t z = min_z; z <= max_z; ++z) {
+		for (int64_t x = min_x; x <= max_x; ++x) {
+			CityAnchor city;
+			_city_anchor(x, z, city);
+			if (city.radius <= 0.0) {
+				continue;
+			}
+			cities.push_back(city);
+			const double dx = city.ax - p_center_x;
+			const double dz = city.az - p_center_z;
+			if (dx * dx + dz * dz <= radius_squared) {
+				hints.push_back({double(city.ax), double(city.az), false});
+			}
+		}
+	}
+
+	// Clip each axis-aligned segment to the circle before projecting onto it.
+	// The look-ahead points keep the giant moving along a road after reaching it.
+	auto add_segment = [&](double p_start, double p_end, double p_fixed, bool p_along_x) {
+		const double cross = p_fixed - (p_along_x ? p_center_z : p_center_x);
+		if (cross * cross >= radius_squared || p_start == p_end) {
+			return;
+		}
+		const double mid = p_along_x ? p_center_x : p_center_z;
+		const double reach = std::sqrt(radius_squared - cross * cross);
+		const double lo = std::max(std::min(p_start, p_end), mid - reach);
+		const double hi = std::min(std::max(p_start, p_end), mid + reach);
+		if (lo > hi) {
+			return;
+		}
+		const double closest = std::clamp(p_along_x ? p_giant_x : p_giant_z, lo, hi);
+		for (double advance : {0.0, -320.0, 320.0}) {
+			const double along = std::clamp(closest + advance, lo, hi);
+			hints.push_back(p_along_x ? RoamingHint{along, p_fixed, true} : RoamingHint{p_fixed, along, true});
+		}
+	};
+
+	for (size_t i = 0; i < cities.size(); ++i) {
+		for (size_t j = i + 1; j < cities.size(); ++j) {
+			Corridor corridor;
+			if (_corridor_between(cities[i], cities[j], corridor)) {
+				add_segment(corridor.a.ax, corridor.corner_x, corridor.corner_z, true);
+				add_segment(corridor.corner_z, corridor.b.az, corridor.corner_x, false);
+			}
+		}
+	}
+	return hints;
 }
 
 Dictionary GigantCityGenerator::get_stats() const {

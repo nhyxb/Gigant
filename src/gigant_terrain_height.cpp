@@ -6,18 +6,54 @@
 #include <godot_cpp/core/error_macros.hpp>
 #include <godot_cpp/core/math.hpp>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 using namespace godot;
 
 namespace {
-int64_t floor_div_i64(int64_t p_a, int64_t p_b) {
-	int64_t q = p_a / p_b;
-	int64_t r = p_a % p_b;
-	if (r != 0 && ((r < 0) != (p_b < 0))) {
-		q -= 1;
-	}
-	return q;
+constexpr uint64_t TH_K_DOMAIN = 0xC2B2AE3D27D4EB4FULL;
+constexpr uint64_t TH_K_MIX = 0x165667B19E3779F9ULL;
+constexpr uint64_t TH_LBL_ANCHOR = 1;
+constexpr uint64_t TH_LBL_JITTER_X = 2;
+constexpr uint64_t TH_LBL_JITTER_Z = 3;
+constexpr uint64_t TH_LBL_RADIUS = 4;
+
+constexpr int64_t TH_L1_CELL_M = 16384;
+constexpr double TH_ANCHOR_JITTER_MAX_M = 5632.0;
+constexpr double TH_CITY_R_MIN_M = 640.0;
+constexpr double TH_CITY_R_SPAN_M = 1920.0;
+constexpr double TH_ANCHOR_P_BASE = 0.55;
+constexpr double TH_ANCHOR_P_SHALLOW_BONUS = 0.25;
+constexpr double TH_ANCHOR_RIVER_REJECT_M = -1.2;
+constexpr double TH_ANCHOR_SHALLOW_LO = -1.2;
+constexpr double TH_ANCHOR_SHALLOW_HI = -0.15;
+constexpr double TH_ANCHOR_MAX_GRADE = 0.15;
+constexpr double TH_ANCHOR_RIDGE_REJECT_M = 180.0;
+
+uint64_t th_sm64(uint64_t p_v) {
+	p_v += 0x9E3779B97F4A7C15ULL;
+	p_v = (p_v ^ (p_v >> 30)) * 0xBF58476D1CE4E5B9ULL;
+	p_v = (p_v ^ (p_v >> 27)) * 0x94D049BB133111EBULL;
+	return p_v ^ (p_v >> 31);
+}
+
+uint64_t th_mix64(uint64_t p_h, uint64_t p_v) {
+	return th_sm64(p_h ^ th_sm64(p_v + TH_K_MIX));
+}
+
+uint64_t th_domain(uint64_t p_label) {
+	return th_sm64(p_label + TH_K_DOMAIN);
+}
+
+double th_h01(uint64_t p_h) {
+	return (double)(p_h >> 11) * (1.0 / 9007199254740992.0);
+}
+
+double th_smooth01(double p_t) {
+	const double c = p_t < 0.0 ? 0.0 : (p_t > 1.0 ? 1.0 : p_t);
+	return c * c * (3.0 - 2.0 * c);
 }
 } // namespace
 
@@ -54,42 +90,189 @@ double GigantTerrainHeight::_sample_layer(double p_wx, double p_wz, double p_lam
 	return (double)noise->sample_2d((int64_t)cx, (int64_t)cz, (float)fx, (float)fz);
 }
 
+double GigantTerrainHeight::_eval_raw_hills(double p_wx, double p_wz) const {
+	// 256 m 丘陵 + 4 阶平滑台地，范围 [-1.0, +11.0] m（保持近域 < 40 m 合约与远景山脊兼容）。
+	const double n256 = _sample_layer(p_wx, p_wz, HILLS_WAVELENGTH);
+	const double t = n256 * 0.5 + 0.5;
+	const double f = t * HILLS_TERRACE_LEVELS;
+	const double fl = std::floor(f);
+	const double fr = f - fl;
+	const double sm = th_smooth01((fr - 0.6) / 0.4);
+	const double terrace = (fl + sm) / HILLS_TERRACE_LEVELS;
+	return -1.0 + 12.0 * terrace;
+}
+
+double GigantTerrainHeight::_eval_ungraded_height(double p_wx, double p_wz) const {
+	const double base = BASE1_AMP * _sample_layer(p_wx, p_wz, BASE1_WAVELENGTH)
+			+ BASE2_AMP * _sample_layer(p_wx, p_wz, BASE2_WAVELENGTH);
+	const double hills = _eval_raw_hills(p_wx, p_wz);
+	const double n512 = _sample_layer(p_wx, p_wz, RIVER_WAVELENGTH);
+	const double wsm = th_smooth01((RIVER_HALF_BAND - std::abs(n512)) / RIVER_HALF_BAND);
+	const double river = -RIVER_DEPTH * wsm;
+	const double d = std::sqrt(p_wx * p_wx + p_wz * p_wz);
+	const double gsm = th_smooth01((d - RIDGE_GATE_START_M) / (RIDGE_GATE_END_M - RIDGE_GATE_START_M));
+	const double rid = 1.0 - std::abs(_sample_layer(p_wx, p_wz, RIDGE_WAVELENGTH));
+	const double ridge = RIDGE_AMP * gsm * rid;
+	return base + hills + river + ridge;
+}
+
+double GigantTerrainHeight::_eval_city_weight(double p_wx, double p_wz) const {
+	const int64_t l1_x = (int64_t)std::floor(p_wx / (double)TH_L1_CELL_M);
+	const int64_t l1_z = (int64_t)std::floor(p_wz / (double)TH_L1_CELL_M);
+	const uint64_t seed = (uint64_t)get_world_seed();
+
+	struct CityCacheSlot {
+		bool valid = false;
+		uint64_t seed = 0;
+		int64_t l1_x = 0;
+		int64_t l1_z = 0;
+		bool has_city = false;
+		double ax = 0.0;
+		double az = 0.0;
+		double radius = 0.0;
+	};
+	thread_local CityCacheSlot cache[4];
+	const size_t cache_idx = (size_t)(((uint64_t)l1_x * 73856093ULL ^ (uint64_t)l1_z * 19349663ULL) & 3ULL);
+	CityCacheSlot &slot = cache[cache_idx];
+
+	if (!slot.valid || slot.seed != seed || slot.l1_x != l1_x || slot.l1_z != l1_z) {
+		slot.valid = true;
+		slot.seed = seed;
+		slot.l1_x = l1_x;
+		slot.l1_z = l1_z;
+		slot.has_city = false;
+
+		uint64_t h = th_domain(TH_LBL_ANCHOR);
+		h = th_mix64(h, 1ULL); // CITY_ALGORITHM_VERSION == 1
+		h = th_mix64(h, seed);
+		h = th_mix64(h, (uint64_t)l1_x);
+		h = th_mix64(h, (uint64_t)l1_z);
+		const double roll = th_h01(h);
+		const int64_t jx = (int64_t)std::floor(th_h01(th_mix64(h, TH_LBL_JITTER_X)) * (2.0 * TH_ANCHOR_JITTER_MAX_M))
+				- (int64_t)TH_ANCHOR_JITTER_MAX_M;
+		const int64_t jz = (int64_t)std::floor(th_h01(th_mix64(h, TH_LBL_JITTER_Z)) * (2.0 * TH_ANCHOR_JITTER_MAX_M))
+				- (int64_t)TH_ANCHOR_JITTER_MAX_M;
+		const double ax = (double)(l1_x * TH_L1_CELL_M + TH_L1_CELL_M / 2 + jx);
+		const double az = (double)(l1_z * TH_L1_CELL_M + TH_L1_CELL_M / 2 + jz);
+
+		const double n512 = _sample_layer(ax, az, RIVER_WAVELENGTH);
+		const double wsm = th_smooth01((RIVER_HALF_BAND - std::abs(n512)) / RIVER_HALF_BAND);
+		const double river = -RIVER_DEPTH * wsm;
+		if (river > TH_ANCHOR_RIVER_REJECT_M) {
+			double p = TH_ANCHOR_P_BASE;
+			if (river >= TH_ANCHOR_SHALLOW_LO && river <= TH_ANCHOR_SHALLOW_HI) {
+				p += TH_ANCHOR_P_SHALLOW_BONUS;
+			}
+			if (roll < p) {
+				const double d = std::sqrt(ax * ax + az * az);
+				const double gsm = th_smooth01((d - RIDGE_GATE_START_M) / (RIDGE_GATE_END_M - RIDGE_GATE_START_M));
+				const double ridge = RIDGE_AMP * gsm * (1.0 - std::abs(_sample_layer(ax, az, RIDGE_WAVELENGTH)));
+				if (ridge < TH_ANCHOR_RIDGE_REJECT_M) {
+					const double hc = _eval_ungraded_height(ax, az);
+					const double dirs[4][2] = { { 128.0, 0.0 }, { -128.0, 0.0 }, { 0.0, 128.0 }, { 0.0, -128.0 } };
+					double max_grade = 0.0;
+					for (int i = 0; i < 4; i++) {
+						const double hn = _eval_ungraded_height(ax + dirs[i][0], az + dirs[i][1]);
+						const double g = std::abs(hn - hc) / 128.0;
+						if (g > max_grade) {
+							max_grade = g;
+						}
+					}
+					if (max_grade <= TH_ANCHOR_MAX_GRADE) {
+						slot.has_city = true;
+						slot.ax = ax;
+						slot.az = az;
+						slot.radius = TH_CITY_R_MIN_M + th_h01(th_mix64(h, TH_LBL_RADIUS)) * TH_CITY_R_SPAN_M;
+					}
+				}
+			}
+		}
+	}
+
+	if (!slot.has_city || slot.radius <= 0.0) {
+		return 0.0;
+	}
+	const double dx = p_wx - slot.ax;
+	const double dz = p_wz - slot.az;
+	const double dist = std::sqrt(dx * dx + dz * dz);
+	const double ratio = dist / slot.radius;
+	if (ratio >= 1.25) {
+		return 0.0;
+	}
+	return th_smooth01((1.25 - ratio) / 0.35);
+}
+
 void GigantTerrainHeight::_eval_base_layers(double p_wx, double p_wz,
 		double &r_base, double &r_hills, double &r_river, double &r_ridge) const {
 	_ensure_noise();
 
-	// ---- base：8 m ×5 + 32 m ×2 双倍频缓起伏 ----
+	// ---- 1) base：低频缓起伏（64 m × 0.60 m + 128 m × 2.20 m）----
 	r_base = BASE1_AMP * _sample_layer(p_wx, p_wz, BASE1_WAVELENGTH)
 			+ BASE2_AMP * _sample_layer(p_wx, p_wz, BASE2_WAVELENGTH);
 
-	// ---- hills：256 m 丘陵 + floor 量化台地（平滑阶地；纯算术 smoothstep）----
-	const double n256 = _sample_layer(p_wx, p_wz, HILLS_WAVELENGTH);
-	const double t = n256 * 0.5 + 0.5; // [0,1]
-	const double f = t * HILLS_TERRACE_LEVELS;
-	const double fl = std::floor(f);
-	const double fr = f - fl; // [0,1)
-	// 台地：每阶内前 60% 为平台（0），后 40% 平滑过渡到下一阶（smoothstep 纯算术）。
-	const double trans = (fr - 0.6) / 0.4;
-	const double tc = trans < 0.0 ? 0.0 : (trans > 1.0 ? 1.0 : trans);
-	const double sm = tc * tc * (3.0 - 2.0 * tc);
-	const double terrace = (fl + sm) / HILLS_TERRACE_LEVELS; // [0,1]
-	r_hills = HILLS_AMP * (terrace * 2.0 - 1.0);
+	// ---- 2) hills：256 m 丘陵 + 4 阶平滑台地 ----
+	r_hills = _eval_raw_hills(p_wx, p_wz);
 
-	// ---- river：512 m ridged 河谷网；谷线 = 噪声零等值线（1−|n| 脊化为谷线）----
+	// ---- 3) river：512 m ridged 河谷网（river 语义合同保持不变）----
 	const double n512 = _sample_layer(p_wx, p_wz, RIVER_WAVELENGTH);
-	const double band = (RIVER_HALF_BAND - std::abs(n512)) / RIVER_HALF_BAND;
-	const double wc = band < 0.0 ? 0.0 : (band > 1.0 ? 1.0 : band);
-	const double wsm = wc * wc * (3.0 - 2.0 * wc);
-	r_river = -RIVER_DEPTH * wsm; // 浅滩缓坡下切（≤4 m；坡度 ~4/15 ≈ 15°）
+	const double a = std::abs(n512);
+	const double wsm = th_smooth01((RIVER_HALF_BAND - a) / RIVER_HALF_BAND);
+	r_river = -RIVER_DEPTH * wsm;
 
-	// ---- ridge：2048 m 远景山脊；幅值随离原点距离 0→250 m 渐升（近域缓丘、外围成山）----
-	const double d = std::sqrt(p_wx * p_wx + p_wz * p_wz); // IEEE 正确舍入，跨端一致
-	const double gate = (d - RIDGE_GATE_START_M) / (RIDGE_GATE_END_M - RIDGE_GATE_START_M);
-	const double gc = gate < 0.0 ? 0.0 : (gate > 1.0 ? 1.0 : gate);
-	const double gsm = gc * gc * (3.0 - 2.0 * gc);
+	// ---- 4) ridge：2048 m 远景山脊（1.5–4.5 km 门控渐升至 250 m）----
+	const double d = std::sqrt(p_wx * p_wx + p_wz * p_wz);
+	const double gsm = th_smooth01((d - RIDGE_GATE_START_M) / (RIDGE_GATE_END_M - RIDGE_GATE_START_M));
 	const double n2048 = _sample_layer(p_wx, p_wz, RIDGE_WAVELENGTH);
-	const double rid = 1.0 - std::abs(n2048); // 脊线族（|n|≈0 处）
+	const double rid = 1.0 - std::abs(n2048);
 	r_ridge = RIDGE_AMP * gsm * rid;
+
+	// ---- 5) 城市聚落缓坡台地整地：压低城内微起伏并用 128 m 街区中心平滑台地 ----
+	const double city_w = _eval_city_weight(p_wx, p_wz);
+	if (city_w > 0.0) {
+		r_base *= (1.0 - 0.85 * city_w);
+
+		const int64_t cx = (int64_t)std::floor((p_wx - 64.0) / 128.0);
+		const int64_t cz = (int64_t)std::floor((p_wz - 64.0) / 128.0);
+		const double fx = std::clamp((p_wx - ((double)cx * 128.0 + 64.0)) / 128.0, 0.0, 1.0);
+		const double fz = std::clamp((p_wz - ((double)cz * 128.0 + 64.0)) / 128.0, 0.0, 1.0);
+		const double sx = th_smooth01((fx - 0.39) / 0.22);
+		const double sz = th_smooth01((fz - 0.39) / 0.22);
+		const double bx_w0 = 1.0 - sx;
+		const double bx_w1 = sx;
+		const double bz_w0 = 1.0 - sz;
+		const double bz_w1 = sz;
+
+		auto block_h = [&](int64_t p_bx, int64_t p_bz) -> double {
+			const double h = _eval_raw_hills((double)p_bx * 128.0 + 64.0, (double)p_bz * 128.0 + 64.0);
+			return std::floor(h / 2.0) * 2.0;
+		};
+		double terrace_h = 0.0;
+		if (bx_w0 > 0.0 && bz_w0 > 0.0) {
+			terrace_h += (bx_w0 * bz_w0) * block_h(cx, cz);
+		}
+		if (bx_w1 > 0.0 && bz_w0 > 0.0) {
+			terrace_h += (bx_w1 * bz_w0) * block_h(cx + 1, cz);
+		}
+		if (bx_w0 > 0.0 && bz_w1 > 0.0) {
+			terrace_h += (bx_w0 * bz_w1) * block_h(cx, cz + 1);
+		}
+		if (bx_w1 > 0.0 && bz_w1 > 0.0) {
+			terrace_h += (bx_w1 * bz_w1) * block_h(cx + 1, cz + 1);
+		}
+		r_hills = r_hills + (0.88 * city_w) * (terrace_h - r_hills);
+	}
+
+	// ---- 6) 河床统一平缓水位与两岸堤岸平滑过渡（相对 ridge 叠加，杜绝远域山脊深切峡谷）----
+	const double local_land = r_base + r_hills;
+	const double water_bed_local = -3.0;
+	const double bank_target_local = 1.5;
+	const double vw = th_smooth01((0.11 - a) / (0.11 - 0.044));
+	const double carved_local = local_land + (0.60 * vw) * (bank_target_local - local_land);
+	const double cw = th_smooth01((0.044 - a) / (0.044 - 0.030));
+	const double final_local = carved_local + cw * (water_bed_local - carved_local);
+
+	// 将局部河道整平形变合入 hills 差值，保持 sample_world_base == base + hills + river + ridge 精确闭合。
+	r_hills = final_local - r_base - r_river;
 }
 
 double GigantTerrainHeight::_crater_delta(const Crater &p_c, double p_wx, double p_wz) const {
@@ -115,6 +298,15 @@ float GigantTerrainHeight::sample_world_base(double p_wx, double p_wz) const {
 	double ridge = 0.0;
 	_eval_base_layers(p_wx, p_wz, base, hills, river, ridge);
 	return (float)(base + hills + river + ridge);
+}
+
+float GigantTerrainHeight::sample_world_river(double p_wx, double p_wz) const {
+	_ensure_noise();
+	const double n512 = _sample_layer(p_wx, p_wz, RIVER_WAVELENGTH);
+	const double band = (RIVER_HALF_BAND - std::abs(n512)) / RIVER_HALF_BAND;
+	const double wc = band < 0.0 ? 0.0 : (band > 1.0 ? 1.0 : band);
+	const double wsm = wc * wc * (3.0 - 2.0 * wc);
+	return (float)(-RIVER_DEPTH * wsm);
 }
 
 float GigantTerrainHeight::sample_world(double p_wx, double p_wz) const {
@@ -219,6 +411,7 @@ void GigantTerrainHeight::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("sample_global", "chunk_x", "chunk_z", "offset"), &GigantTerrainHeight::sample_global);
 	ClassDB::bind_method(D_METHOD("sample_world", "wx", "wz"), &GigantTerrainHeight::sample_world);
 	ClassDB::bind_method(D_METHOD("sample_world_base", "wx", "wz"), &GigantTerrainHeight::sample_world_base);
+	ClassDB::bind_method(D_METHOD("sample_world_river", "wx", "wz"), &GigantTerrainHeight::sample_world_river);
 	ClassDB::bind_method(D_METHOD("sample_layers_global", "chunk_x", "chunk_z", "offset"), &GigantTerrainHeight::sample_layers_global);
 	ClassDB::bind_method(D_METHOD("add_crater", "cx", "cz", "semi_a", "semi_b", "rotation_deg", "depth"), &GigantTerrainHeight::add_crater);
 	ClassDB::bind_method(D_METHOD("clear_craters"), &GigantTerrainHeight::clear_craters);

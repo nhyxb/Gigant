@@ -47,11 +47,11 @@ public:
 	GigantTerrainHeight();
 	~GigantTerrainHeight() override;
 
-	// ---- 分层参数（ADR-15 §6.2；变更必须递增 TERRAIN_HEIGHT_VERSION）----
-	static constexpr double BASE1_WAVELENGTH = 8.0; ///< m（2 的幂）
-	static constexpr double BASE1_AMP = 5.0; ///< m
-	static constexpr double BASE2_WAVELENGTH = 32.0; ///< m
-	static constexpr double BASE2_AMP = 2.0; ///< m
+	// ---- 分层参数（ADR-15 §6.2 / ADR-17 §6：低频缓起伏，抑制城区蛋托碎包）----
+	static constexpr double BASE1_WAVELENGTH = 64.0; ///< m（2 的幂）
+	static constexpr double BASE1_AMP = 0.60; ///< m
+	static constexpr double BASE2_WAVELENGTH = 128.0; ///< m
+	static constexpr double BASE2_AMP = 2.20; ///< m
 	static constexpr double HILLS_WAVELENGTH = 256.0; ///< m
 	static constexpr double HILLS_AMP = 12.0; ///< m
 	static constexpr double HILLS_TERRACE_LEVELS = 4.0; ///< 台地阶数
@@ -73,6 +73,8 @@ public:
 	float sample_world(double p_wx, double p_wz) const;
 	/// 世界坐标采样（不含陨坑 = 物理层静态基座；ADR-05 方案 B：物理高度场为纯净宏观地貌）。
 	float sample_world_base(double p_wx, double p_wz) const;
+	/// 快速采样 river 层下切深度（<= 0，m；与 sample_layers_global["river"] 精确同源）。
+	float sample_world_river(double p_wx, double p_wz) const;
 
 	/// 分层诊断采样（测试断言各层贡献用；含 base/hills/river/ridge/crater/total）。
 	Dictionary sample_layers_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset) const;
@@ -111,6 +113,9 @@ private:
 
 	/// λ 波长格点采样：int64 世界格点 + double 小数分解 → sample_2d（2 的幂 λ ≤ 2048）。
 	double _sample_layer(double p_wx, double p_wz, double p_lambda) const;
+	double _eval_raw_hills(double p_wx, double p_wz) const;
+	double _eval_ungraded_height(double p_wx, double p_wz) const;
+	double _eval_city_weight(double p_wx, double p_wz) const;
 
 	/// 各层贡献（不含陨坑）。
 	void _eval_base_layers(double p_wx, double p_wz,

@@ -105,6 +105,9 @@ public:
 
 	/// 初始化（世界种子 + 权威高度源；预热采样确保噪声基座就位，后台只读）。
 	bool setup(int64_t p_world_seed, const Ref<GigantTerrainHeight> &p_height);
+	bool uses_world(const Ref<GigantTerrainHeight> &p_height, int64_t p_seed) const {
+		return initialized && height == p_height && world_seed == p_seed;
+	}
 
 	/// 生成完整城市区块负载（L1–L5 全确定性，无任何时序/计时字段——
 	/// 同 seed 同坐标跨实例 var_to_bytes 按位一致；const 线程安全）。
@@ -115,6 +118,15 @@ public:
 	/// 扫描区块周边 L1 格（chebyshev 环 0..max_ring_cells），返回最近城市锚点：
 	/// { exists, l1_x, l1_z, anchor_wx, anchor_wz, radius_m, chunk_x, chunk_z }。
 	Dictionary find_city_near(int64_t p_chunk_x, int64_t p_chunk_z, int64_t p_max_ring_cells) const;
+
+	struct RoamingHint {
+		double x;
+		double z;
+		bool corridor;
+	};
+	/// ADR-18: anchors and nearby points on real corridor segments inside the roaming circle.
+	std::vector<RoamingHint> roaming_hints(double p_center_x, double p_center_z, double p_radius,
+			double p_giant_x, double p_giant_z) const;
 
 	/// 配置统计（无生成计数——生成路径 const 无共享可变态，线程安全合同）。
 	Dictionary get_stats() const;

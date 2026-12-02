@@ -25,6 +25,8 @@
 
 namespace godot {
 
+class GigantGiantSimulation;
+
 /// 四套独立加载半径调度骨架 + LRU 区块缓存（ADR-15 §3；设计文档 §三.1）：
 ///
 ///   * RING_PHYSICS（极小物理圈 128–256 m）：区块负载 = 65×65 @1 m 静态高度场 →
@@ -33,7 +35,7 @@ namespace godot {
 ///   * RING_S0（精细渲染圈）：确定性轻量清单负载（宏高度抽样），阶段 2 第二步
 ///     替换为分组 MultiMesh 城市负载；
 ///   * RING_S1（远景 LOD 圈 2–8 km）：同 S0 清单负载，无物理节点；
-///   * RING_S2（动态漫游圈）：半径 = base × giant_scale（阶段 3 巨人体型档位入口）。
+///   * RING_S2（动态漫游圈）：同步 ADR-18 已提交档位，也支持独立的 base × giant_scale。
 ///
 /// ISS-06 工程化承载（ADR-15 §3.4，设计文档 §三.1 原文纪律）：
 ///   * 后台线程池（std::thread，线程数 = Profile background_threads_max）只做纯数据计算，
@@ -69,11 +71,15 @@ public:
 	/// 每帧传入参考点（主角/相机）全局位置（ADR-08 标准形）。
 	void set_center_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset);
 
-	/// S2 动态漫游圈缩放（阶段 3 巨人体型档位入口；本步只落半径缩放语义）。
+	/// S2 独立调度模式（base × scale）。
 	void set_giant_scale(double p_scale);
+	/// 主线程从 L1 同步玩家中心和当前物理档位的绝对 S2 半径。
+	void sync_giant(const Ref<GigantGiantSimulation> &p_giant);
 
 	/// 主线程单帧批量提交的节点操作预算（挂载 + 释放；默认 16）。
 	void set_max_commits_per_frame(int64_t p_max);
+	/// 主线程单帧 S1 远景城市负载提交上限（0 = 不限；交互巡检可设 512 防大半径单帧尖峰）。
+	void set_max_city_commits_per_frame(int64_t p_max);
 
 	/// 中心移动多少米以上才重算期望集差分（默认 8 m；更小移动为稳态 no-op）。
 	void set_recenter_threshold_m(double p_meters);
@@ -82,13 +88,17 @@ public:
 	/// 全部已挂载物理区块节点位置 += offset（主线程批量）。
 	Dictionary on_origin_shifted(const Vector3 &p_offset);
 
-	/// 单圈统计：{ ring, name, radius_m, active_count, wanted_count, loaded_total,
+	/// 单圈统计：{ ring, name, radius_m, on_demand, active_count, wanted_count, loaded_total,
 	/// unloaded_total, cache_hits, cache_misses, cache_evictions, mounted_nodes }。
 	Dictionary get_ring_stats(int64_t p_ring) const;
+	/// 空间资格查询，用于按需 S2；与区块数据是否已经加载无关。
+	bool is_chunk_in_ring(int64_t p_ring, int64_t p_cx, int64_t p_cz) const;
 
 	/// 单区块状态：{ ring, active, wanted, cached, data_size, compute_usec, from_cache,
 	/// has_body, body_position, has_city, city_buildings, city_blocks, city_gen_usec }。
 	Dictionary get_chunk_info(int64_t p_ring, int64_t p_chunk_x, int64_t p_chunk_z) const;
+	/// 读取已激活区块的城市负载字典（未激活或无城市负载返回空字典）。
+	Dictionary get_active_city_payload(int64_t p_ring, int64_t p_chunk_x, int64_t p_chunk_z) const;
 
 	/// 全局统计（ISS-06 证据与 LRU 断言）：{ threads, lru_cache_max, lru_cache_size,
 	/// lru_hits, lru_misses, lru_evictions, tasks_total, tasks_off_main,
@@ -172,6 +182,10 @@ private:
 	// ---- 圈状态 ----
 	double ring_radius_m[4] = { 0.0, 0.0, 0.0, 0.0 };
 	double giant_scale = 1.0;
+	double synced_roaming_radius_m = -1.0;
+	double synced_roaming_center_x = 0.0;
+	double synced_roaming_center_z = 0.0;
+	double _effective_radius(int64_t p_ring) const;
 	std::unordered_map<ChunkKey, ActiveChunk, ChunkKeyHash> active[4];
 	std::unordered_set<ChunkKey, ChunkKeyHash> wanted[4];
 	std::unordered_set<ChunkKey, ChunkKeyHash> inflight; ///< 已入队（后台任务或待提交缓存命中）防重复
@@ -201,6 +215,7 @@ private:
 
 	// ---- 主线程批量提交 ----
 	int64_t max_commits_per_frame = 16;
+	int64_t max_city_commits_per_frame = 0; ///< 0 = 不限（测试兼容）
 	Node *ring_root = nullptr; ///< 物理圈容器（本节点子级）
 	int64_t commits_total = 0;
 	int64_t commits_on_main = 0;
@@ -236,7 +251,6 @@ private:
 	void _deactivate_chunk(const ChunkKey &p_key);
 	void _process_commit_batch();
 	PackedFloat32Array _bake_payload(const ChunkKey &p_key, bool p_off_main, double &r_usec) const;
-	bool _chunk_in_ring(int64_t p_ring, int64_t p_cx, int64_t p_cz) const;
 };
 
 } // namespace godot

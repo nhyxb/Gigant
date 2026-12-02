@@ -1,74 +1,86 @@
 shader_type spatial;
-// 正式 Toroidal 2.5D Clipmap 地形着色器（ADR-15 §5.4；PoC-04 着色器的正式化后继）。
+// 正式 Toroidal 2.5D Clipmap 地形着色器（ADR-15 §5.4 / ADR-17 §4）。
 //
 // Mobile 基线铁律（AGENTS.md §2；先在 Mobile 验证，Forward+ 仅开发对照）：
 //   * 只用 Vulkan core 能力（顶点纹理采样 + 片元屏幕空间导数 dFdx/dFdy 法线），
-//     无 Forward+ 专属特性（无体积雾/计算着色器/贴花/阴影投射）；
-//   * 每级一个 MeshInstance，着色器极简。
+//     无 Forward+ 专属特性（无体积雾/计算着色器/贴花）；
+//   * 允许接收方向光阴影（去掉 shadows_disabled），地形节点自身保持 SHADOW_CASTING_SETTING_OFF；
+//   * 每级一个 MeshInstance，着色器极简；u_surface_mask 在 vertex() 采样避免 TBDR 片元多纹理开销。
 //
 // toroidal 存储的 mediump 安全 UV 路径（ADR-15 §5.4；全部整数步进，fp16 下逐步精确）：
-//   1. 网格属性 attr = (k−64)·s（|attr| ≤ 256·s，s 为 2 的幂）→ k = attr·(1/s) + 64 精确
-//      （整数 ≤ 128，fp16 尾数 11 位足够）；
-//   2. slot = mod(k + u_wrap, 129)：k+u_wrap ∈ [0,256] 整数（fp16 精确；129/129 等整除边界
-//      精确，mod 结果 ∈ [0,128]）——u_wrap = 窗口起点 mod 129，为世界量在着色器侧的唯一投影
-//      （每级每帧常量，非顶点级大坐标）；
-//   3. uv = (slot + 0.5)·(1/129) ∈ (0,1)：fp16 相对误差 2^-11 → ≤ 0.063 纹素；
-//   4. 高度纹理 filter_nearest：toroidal 存储中相邻槽位可能对应不相邻的世界列（wrap 接缝），
-//      linear 跨槽混色在接缝处语义错误；每顶点精确命中纹素中心（漂移 < 0.5 纹素），
-//      nearest 恒取正确纹素且零混色——比 PoC-04 的 filter_linear（精确中心下等价）更稳健。
-//
-// 4 层地表着色通道（ADR-15 §5.4 预留扩展协议）：
-//   * u_layer0 河谷草甸/浅滩、u_layer1 丘陵台地、u_layer2 山脊岩：当前按高度带 + 坡度程序化混合；
-//   * u_layer3 + u_layer3_control：路网（阶段 2 第二步）与 CraterStamp（阶段 4 足印凹陷着色）
-//     的预留扩展通道——当前 control 恒 0（无贴图依赖、无空采样器陷阱），后续按 control 分量
-//     接入路网遮罩/凹陷染色而不改本 shader 的主结构。
+//   1. 网格属性 attr = (k−64)·s → k = attr·(1/s) + 64 ∈ [0,128]
+//   2. slot = mod(k + u_wrap, 129) ∈ [0,128]
+//   3. uv = (slot + 0.5)·(1/129) ∈ (0,1)
+//   4. filter_nearest：对高度与地表控制同址 toroidal 存储，跨 wrap 接缝零混色。
 
-render_mode cull_back, diffuse_lambert, specular_disabled, shadows_disabled;
+render_mode cull_back, diffuse_lambert, specular_disabled;
 
-uniform sampler2D u_height : filter_nearest, repeat_disable; // R32F 129x129 toroidal 存储（每级一张）
+uniform sampler2D u_height : filter_nearest, repeat_disable; // R32F 129x129 toroidal 存储
+uniform sampler2D u_surface_mask : filter_nearest, repeat_disable; // RGBA8 129x129 (R:路网 G:城市硬化 B:河谷浅滩 A:保留)
 uniform vec2 u_inv_s;   // 1 / s_L（2 的幂，每级常量）
 uniform vec2 u_inv_129; // 1 / 129（每级常量）
 uniform vec2 u_wrap;    // 窗口起点 mod 129 ∈ [0,128]（每级常量；toroidal 寻址）
 
-uniform vec3 u_layer0_albedo; // 河谷草甸/浅滩
-uniform vec3 u_layer1_albedo; // 丘陵台地
+uniform vec3 u_layer0_albedo; // 荒野河谷草甸
+uniform vec3 u_layer1_albedo; // 丘陵台地坡面
 uniform vec3 u_layer2_albedo; // 山脊岩（高海拔/陡坡）
-uniform vec3 u_layer3_albedo; // 路网/CraterStamp 预留扩展占位
-uniform vec4 u_layer3_control; // 预留通道控制（x: 路网强度 y: 凹陷染色 z/w: 预留；当前恒 0）
+uniform vec3 u_layer3_albedo; // 道路沥青主色
+uniform vec3 u_urban_albedo; // 城市水泥硬化基底
+uniform vec3 u_river_sand_albedo; // 浅滩砂砾岸线
+uniform vec3 u_river_water_albedo; // 浅滩河水
+uniform vec4 u_layer3_control; // x: 路网强度 y: CraterStamp(阶段4预留) z: 城市硬化强度 w: 河谷浅滩强度
 
 varying float v_height;
 varying vec3 v_world;
+varying vec4 v_surface;
 
 void vertex() {
-	// 阶段 1：网格局部属性 → 窗口内格点序 k ∈ [0,128]（整数精确；相机/原点量零参与）。
 	vec2 k = VERTEX.xz * u_inv_s + 64.0;
-	// 阶段 2：toroidal 槽位（整数 ≤ 256，mod 精确）→ 纹素中心 UV。
 	vec2 slot = mod(k + u_wrap, 129.0);
 	vec2 uv = (slot + 0.5) * u_inv_129;
-	// 阶段 3：R32F VTF 位移。裙边顶点同 xz → 同 UV，与地表同步位移遮挡 LOD 硬切换接缝。
+
 	float h = texture(u_height, uv).r;
 	VERTEX.y += h;
 	v_height = h;
+	v_surface = texture(u_surface_mask, uv);
 	v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 }
 
 void fragment() {
-	// 屏幕空间导数法线（Vulkan core；对硬切换 + 裙边拓扑稳健，同 PoC-04）。
-	vec3 n = normalize(cross(dFdx(v_world), dFdy(v_world)));
-	if (n.y < 0.0) {
-		n = -n;
+	vec3 world_n = normalize(cross(dFdx(v_world), dFdy(v_world)));
+	if (world_n.y < 0.0) {
+		world_n = -world_n;
 	}
-	NORMAL = n;
+	// Godot fragment NORMAL 需为视图空间（world_n 保留于世界空间判定陡坡）
+	NORMAL = normalize((VIEW_MATRIX * vec4(world_n, 0.0)).xyz);
 
-	// 高度带（近域 ±~30 m；远景山脊 0–250 m 饱和成岩带）与坡度。
-	float band = clamp(v_height / 40.0 + 0.5, 0.0, 1.0);
-	float steep = clamp((1.0 - n.y) * 3.0, 0.0, 1.0);
-	float rock = max(steep, band * band); // 陡坡或高海拔 → 岩
+	// 1) 基础荒野/坡地/山脊层次（避免高海拔城区整体饱和成岩石灰）
+	float band = clamp((v_height + 16.0) / 140.0, 0.0, 1.0);
+	float steep = smoothstep(0.16, 0.45, 1.0 - world_n.y);
+	float peak_rock = smoothstep(145.0, 225.0, v_height);
+	float rock = max(steep, peak_rock);
 	vec3 ground = mix(u_layer0_albedo, u_layer1_albedo, band);
 	vec3 albedo = mix(ground, u_layer2_albedo, rock);
-	// 预留扩展通道（路网/CraterStamp；当前 control 恒 0 → 恒无贡献）。
-	albedo = mix(albedo, u_layer3_albedo, clamp(u_layer3_control.x, 0.0, 1.0));
+
+	// 2) 浅滩河谷（B 通道 * u_layer3_control.w）：岸线砂砾 -> 浅水
+	float river_raw = clamp(v_surface.b, 0.0, 1.0) * clamp(u_layer3_control.w, 0.0, 1.0);
+	float bank_w = smoothstep(0.06, 0.34, river_raw);
+	float water_w = smoothstep(0.36, 0.72, river_raw);
+	vec3 river_col = mix(u_river_sand_albedo, u_river_water_albedo, water_w);
+	albedo = mix(albedo, river_col, bank_w);
+
+	// 3) 城市水泥硬化区（G 通道 * u_layer3_control.z）：避开深水河槽
+	float urban_w = clamp(v_surface.g, 0.0, 1.0) * clamp(u_layer3_control.z, 0.0, 1.0) * (1.0 - water_w);
+	albedo = mix(albedo, u_urban_albedo, urban_w * 0.92);
+
+	// 4) 16x16 @4m 路网（R 通道 * u_layer3_control.x）：深槽桥面交点保持河水穿行桥下
+	float road_raw = clamp(v_surface.r, 0.0, 1.0) * clamp(u_layer3_control.x, 0.0, 1.0);
+	road_raw *= (1.0 - smoothstep(0.34, 0.56, river_raw));
+	float curb_w = smoothstep(0.10, 0.42, road_raw);
+	float asphalt_w = smoothstep(0.42, 0.78, road_raw);
+	vec3 road_col = mix(u_urban_albedo * 0.65, u_layer3_albedo, asphalt_w);
+	albedo = mix(albedo, road_col, curb_w);
 
 	ALBEDO = albedo;
-	ROUGHNESS = 0.95;
+	ROUGHNESS = mix(0.94, 0.32, water_w * (1.0 - curb_w));
 }

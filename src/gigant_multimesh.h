@@ -4,6 +4,7 @@
 #include <godot_cpp/classes/multi_mesh.hpp>
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/templates/hash_map.hpp>
+#include <godot_cpp/variant/color.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_int64_array.hpp>
 #include <godot_cpp/variant/transform3d.hpp>
@@ -24,15 +25,22 @@ class GigantMultiMeshPool : public RefCounted {
 public:
 	/// 一次性附加到 MultiMesh 并分配容量（instance_count = capacity）。重复附加先清理旧状态。
 	bool attach(const Ref<MultiMesh> &p_multimesh, int64_t p_capacity);
+	/// 同 attach，允许开启每实例颜色（set_use_colors 必须在 set_instance_count 前调用）。
+	bool attach_with_colors(const Ref<MultiMesh> &p_multimesh, int64_t p_capacity, bool p_use_colors);
 
 	int64_t get_capacity() const;
 	int64_t get_active_count() const;
 
 	/// 尾部追加实例。logical_id 必须唯一，重复或超容量返回 false。
 	bool add_instance(int64_t p_logical_id, const Transform3D &p_transform);
+	/// 尾部追加带逐实例颜色的实例（attach_with_colors(..., true) 时写入 instance_color）。
+	bool add_instance_colored(int64_t p_logical_id, const Transform3D &p_transform, const Color &p_color);
 
 	/// 尾部交换移除单实例。逻辑 ID 不存在返回 false。
 	bool remove_instance(int64_t p_logical_id);
+
+	/// 浮动原点同步平移：将所有活跃实例变换原点加上 p_offset 并写入 MultiMesh（O(active)）。
+	int64_t shift_all_transforms(const Vector3 &p_offset);
 
 	/// 单帧批量移除（PoC-03 基准入口）。返回：
 	/// { removed, elapsed_usec, transform_updates, visible_count_updates, buffer_uploads }
@@ -75,7 +83,10 @@ private:
 	std::vector<int64_t> id_at_index;
 	/// 权威变换副本（与 id_at_index 同长，索引一致）。
 	std::vector<Transform3D> transform_at_index;
+	/// 逐实例颜色副本（use_colors == true 时与 id_at_index 同长）。
+	std::vector<Color> color_at_index;
 
+	bool use_colors = false;
 	int32_t active = 0;
 	int32_t capacity = 0;
 

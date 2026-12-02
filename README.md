@@ -73,14 +73,15 @@ Gigant/
 │   ├── gigant_test_node.{h,cpp}    #   最小测试节点：调用、属性、信号、SceneTree 读取
 │   ├── gigant_grid/noise/origin/input.{h,cpp}   # 阶段 1 基础设施（ADR-08 ~ ADR-11）
 │   ├── gigant_multimesh/clipmap.{h,cpp}         # PoC-03 / PoC-04 热路径模块（ADR-13 / ADR-14；PoC 存档并存）
-│   └── gigant_profile/terrain_height/terrain/stream.{h,cpp}  # 阶段 2 第一步（ADR-15：Profile / 权威高度 / toroidal 地形 / 四半径调度）
+│   ├── gigant_profile/terrain_height/terrain/stream.{h,cpp}  # 阶段 2 第一步（ADR-15：Profile / 权威高度 / toroidal 地形 / 四半径调度）
+│   └── gigant_city.{h,cpp}                      # 阶段 2 第二步（ADR-16：L1 五层确定性城市生成 + 永久建筑 ID）
 ├── data/profiles/                  # 双端质量 Profile JSON（Linux Forward+ / Android Mobile，ADR-15 §2）
 ├── assets/shaders/                 # 正式地形 shader（Mobile 基线，ADR-15 §5.4）
 ├── scripts/main/main.gd            # 主场景胶水：仅调用 C++ 冒烟节点，无玩法逻辑
 ├── scenes/main/main.tscn           # 主场景：Main(Node3D) + CppProbe(GigantTestNode)
-├── tests/smoke/                    # headless 冒烟断言（退出码 0/1；共 8 项：5 项阶段 1 + profile/terrain/stream 阶段 2）
+├── tests/smoke/                    # headless 冒烟断言（退出码 0/1；共 9 项：5 项阶段 1 + profile/terrain/stream 阶段 2 第一步 + city 阶段 2 第二步）
 ├── tests/pocs/                     # 阶段 1 PoC-01~04（入口 UI / 基准 / 可视模式 + 真机验收数据，见 tests/pocs/README.md）
-├── docs/adr/                       # 决策记录（ADR-05 终裁 + ADR-06 ~ ADR-15；不改动已冻结的评审文档）
+├── docs/adr/                       # 决策记录（ADR-05 终裁 + ADR-06 ~ ADR-16；不改动已冻结的评审文档）
 ├── thirdparty/godot-cpp            # git submodule（固定提交）
 └── bin/                            # 构建产物（gitignore）：libgigant.<platform>.<target>.<arch>.so
 ```
@@ -124,10 +125,16 @@ godot --headless --path . --import
 # 2) GDExtension 加载 / 注册 / SceneTree 数据交互冒烟（退出码 0=PASS, 1=FAIL）
 godot --headless --path . --script res://tests/smoke/gigant_smoke_test.gd
 
-# 3) 主场景启动冒烟（C++ 节点在真实 SceneTree 中运行）
+# 3) 全部 9 项冒烟（5 项阶段 1 + profile/terrain/stream/city；逐项退出码判定）
+for t in gigant_coords_test gigant_noise_test gigant_origin_test gigant_input_test \
+         gigant_profile_test gigant_terrain_test gigant_stream_test gigant_city_test; do
+    godot --headless --path . --script res://tests/smoke/$t.gd || echo "FAIL: $t"
+done
+
+# 4) 主场景启动冒烟（C++ 节点在真实 SceneTree 中运行）
 godot --headless --path . --quit-after 10
 
-# 4) 脚本语法检查
+# 5) 脚本语法检查
 godot --headless --path . --check-only --script res://scripts/main/main.gd
 godot --headless --path . --check-only --script res://tests/smoke/gigant_smoke_test.gd
 ```

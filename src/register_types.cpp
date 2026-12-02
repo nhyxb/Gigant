@@ -4,6 +4,7 @@
 #include <godot_cpp/core/defs.hpp>
 #include <godot_cpp/godot.hpp>
 
+#include "gigant_city.h"
 #include "gigant_clipmap.h"
 #include "gigant_grid.h"
 #include "gigant_input.h"
@@ -43,6 +44,9 @@ void initialize_gigant_module(ModuleInitializationLevel p_level) {
 	GDREGISTER_CLASS(GigantTerrainHeight);
 	GDREGISTER_CLASS(GigantTerrain);
 	GDREGISTER_CLASS(GigantStreamScheduler);
+	// 阶段 2 第二步（ADR-16）：L1 纯 C++ 五层确定性城市生成与永久建筑 ID
+	//（零场景树节点依赖；消费 GigantTerrainHeight 权威高度；经调度器后台线程安全调用）。
+	GDREGISTER_CLASS(GigantCityGenerator);
 }
 
 void uninitialize_gigant_module(ModuleInitializationLevel p_level) {

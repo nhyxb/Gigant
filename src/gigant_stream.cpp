@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <utility>
 
 using namespace godot;
 
@@ -59,12 +60,15 @@ void GigantStreamScheduler::_worker_loop() {
 }
 
 void GigantStreamScheduler::_enqueue_chunk_job(const ChunkKey &p_key) {
-	// 捕获共享高度权威源（RefCounted 原子引用计数，跨线程安全）；不捕获任何 Node。
+	// 捕获共享权威源（RefCounted 原子引用计数，跨线程安全）；不捕获任何 Node。
 	const Ref<GigantTerrainHeight> height = this->height;
+	// L1 城市生成器（const 纯数据，后台线程安全；ADR-16 §10）。S0/S1 圈才生成。
+	const Ref<GigantCityGenerator> city = this->city_gen;
+	const bool want_city = city.is_valid() && p_key.ring != RING_PHYSICS && p_key.ring != RING_S2;
 	pending_jobs.fetch_add(1);
 	{
 		std::unique_lock<std::mutex> lock(job_mutex);
-		job_queue.push_back([this, p_key, height]() {
+		job_queue.push_back([this, p_key, height, city, want_city]() {
 			const bool off_main = !Thread::is_main_thread();
 			double usec = 0.0;
 			const PackedFloat32Array data = _bake_payload(p_key, off_main, usec);
@@ -74,6 +78,14 @@ void GigantStreamScheduler::_enqueue_chunk_job(const ChunkKey &p_key) {
 			result.compute_usec = usec;
 			result.ran_off_main = off_main;
 			result.from_cache = false;
+			if (want_city) {
+				// 城市区块负载（纯数据；const 无共享可变态，并发安全）。
+				const auto t0 = std::chrono::steady_clock::now();
+				result.city = city->generate_chunk(p_key.x, p_key.z);
+				result.has_city = true;
+				result.city_usec = (double)std::chrono::duration_cast<std::chrono::microseconds>(
+						std::chrono::steady_clock::now() - t0).count();
+			}
 			{
 				std::unique_lock<std::mutex> rlock(result_mutex);
 				ready_results.push_back(std::move(result));
@@ -129,6 +141,18 @@ bool GigantStreamScheduler::setup(const Ref<GigantQualityProfile> &p_profile,
 	initialized = true;
 	dirty = true;
 	return true;
+}
+
+void GigantStreamScheduler::set_city_generator(const Ref<GigantCityGenerator> &p_gen) {
+	ERR_FAIL_COND_MSG(!initialized,
+			"GigantStreamScheduler.set_city_generator: call setup() first");
+	ERR_FAIL_COND_MSG(p_gen.is_null(),
+			"GigantStreamScheduler.set_city_generator: generator must not be null");
+	// 后台 worker 经入队时捕获的 Ref 访问生成器（写侧加锁，读侧无竞争）。
+	{
+		std::unique_lock<std::mutex> lock(job_mutex);
+		city_gen = p_gen;
+	}
 }
 
 void GigantStreamScheduler::set_giant_scale(double p_scale) {
@@ -273,7 +297,7 @@ void GigantStreamScheduler::_deactivate_chunk(const ChunkKey &p_key) {
 	unloaded_total[ring] += 1;
 	// 负载进 LRU 缓存（数据保留，节点不保留——节点生命周期只属于活跃集；
 	// 烘焙线程证据随负载保留，供缓存重挂后的 ISS-06 断言链）。
-	_cache_put(p_key, chunk.data, chunk.compute_usec, chunk.ran_off_main);
+	_cache_put(p_key, chunk);
 	if (chunk.body != nullptr) {
 		// 节点释放统一走主线程批量提交（ISS-06）。
 		pending_unloads.push_back(chunk.body);
@@ -287,9 +311,23 @@ void GigantStreamScheduler::_activate_chunk(const JobResult &p_result) {
 	chunk.compute_usec = p_result.compute_usec;
 	chunk.from_cache = p_result.from_cache;
 	chunk.ran_off_main = p_result.ran_off_main;
+	chunk.city = p_result.city;
+	chunk.has_city = p_result.has_city;
+	chunk.city_usec = p_result.city_usec;
 	tasks_total += 1;
 	if (p_result.ran_off_main) {
 		tasks_off_main += 1;
+	}
+	if (p_result.has_city) {
+		// 城市负载统计（主线程提交路径累计；ADR-16 §10.4）。
+		city_chunks_total += 1;
+		city_gen_usec_total += p_result.city_usec;
+		if (p_result.city_usec > city_gen_usec_max) {
+			city_gen_usec_max = p_result.city_usec;
+		}
+		const Dictionary counts = p_result.city["counts"];
+		city_buildings_total += (int64_t)counts["buildings"];
+		city_blocks_total += (int64_t)counts["blocks"];
 	}
 	if (p_result.key.ring == RING_PHYSICS) {
 		// ADR-05 方案 B：静态 HeightMapShape3D，map_data 载入时一次写入、运行时零覆写。
@@ -320,13 +358,15 @@ void GigantStreamScheduler::_activate_chunk(const JobResult &p_result) {
 
 // ---- LRU ----
 
-void GigantStreamScheduler::_cache_put(const ChunkKey &p_key,
-		const PackedFloat32Array &p_data, double p_usec, bool p_off_main) {
+void GigantStreamScheduler::_cache_put(const ChunkKey &p_key, const ActiveChunk &p_chunk) {
 	auto it = lru_map.find(p_key);
 	if (it != lru_map.end()) {
 		// 重复卸载：更新数据并触碰。
-		it->second.data = p_data;
-		it->second.compute_usec = p_usec;
+		it->second.data = p_chunk.data;
+		it->second.compute_usec = p_chunk.compute_usec;
+		it->second.city = p_chunk.city;
+		it->second.has_city = p_chunk.has_city;
+		it->second.city_usec = p_chunk.city_usec;
 		lru_order.erase(it->second.lru_it);
 		lru_order.push_front(p_key);
 		it->second.lru_it = lru_order.begin();
@@ -334,9 +374,12 @@ void GigantStreamScheduler::_cache_put(const ChunkKey &p_key,
 	}
 	lru_order.push_front(p_key);
 	CacheEntry entry;
-	entry.data = p_data;
-	entry.compute_usec = p_usec;
-	entry.ran_off_main = p_off_main;
+	entry.data = p_chunk.data;
+	entry.compute_usec = p_chunk.compute_usec;
+	entry.ran_off_main = p_chunk.ran_off_main;
+	entry.city = p_chunk.city;
+	entry.has_city = p_chunk.has_city;
+	entry.city_usec = p_chunk.city_usec;
 	entry.lru_it = lru_order.begin();
 	lru_map.emplace(p_key, std::move(entry));
 	_cache_evict_to_cap();
@@ -354,6 +397,9 @@ bool GigantStreamScheduler::_cache_touch(const ChunkKey &p_key, JobResult &r_out
 	r_out.data = it->second.data;
 	r_out.compute_usec = it->second.compute_usec;
 	r_out.ran_off_main = it->second.ran_off_main;
+	r_out.city = it->second.city;
+	r_out.has_city = it->second.has_city;
+	r_out.city_usec = it->second.city_usec;
 	r_out.from_cache = true;
 	// 命中即出缓存（负载回到活跃集；缓存只存非活跃数据）。
 	lru_order.erase(it->second.lru_it);
@@ -568,6 +614,16 @@ Dictionary GigantStreamScheduler::get_chunk_info(int64_t p_ring, int64_t p_chunk
 	out["from_cache"] = is_active ? a->second.from_cache : false;
 	out["has_body"] = is_active && a->second.body != nullptr;
 	out["body_position"] = (is_active && a->second.body != nullptr) ? a->second.body->get_position() : Vector3();
+	out["has_city"] = is_active && a->second.has_city;
+	if (is_active && a->second.has_city) {
+		const Dictionary counts = a->second.city["counts"];
+		out["city_buildings"] = (int64_t)counts["buildings"];
+		out["city_blocks"] = (int64_t)counts["blocks"];
+	} else {
+		out["city_buildings"] = 0;
+		out["city_blocks"] = 0;
+	}
+	out["city_gen_usec"] = is_active ? a->second.city_usec : 0.0;
 	return out;
 }
 
@@ -605,6 +661,13 @@ Dictionary GigantStreamScheduler::get_stats() const {
 	out["busy"] = pending_jobs.load() > 0 || backlog > 0 || !pending_unloads.empty();
 	out["giant_scale"] = giant_scale;
 	out["recenter_threshold_m"] = recenter_threshold_m;
+	// L1 城市负载统计（ADR-16 §10.4）。
+	out["city_gen_enabled"] = city_gen.is_valid();
+	out["city_chunks_total"] = city_chunks_total;
+	out["city_buildings_total"] = city_buildings_total;
+	out["city_blocks_total"] = city_blocks_total;
+	out["city_gen_usec_total"] = city_gen_usec_total;
+	out["city_gen_usec_max"] = city_gen_usec_max;
 	return out;
 }
 
@@ -627,6 +690,8 @@ bool GigantStreamScheduler::_chunk_in_ring(int64_t p_ring, int64_t p_cx, int64_t
 
 void GigantStreamScheduler::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("setup", "profile", "height"), &GigantStreamScheduler::setup);
+	ClassDB::bind_method(D_METHOD("set_city_generator", "generator"),
+			&GigantStreamScheduler::set_city_generator);
 	ClassDB::bind_method(D_METHOD("set_center_global", "chunk_x", "chunk_z", "offset"),
 			&GigantStreamScheduler::set_center_global);
 	ClassDB::bind_method(D_METHOD("set_giant_scale", "scale"), &GigantStreamScheduler::set_giant_scale);

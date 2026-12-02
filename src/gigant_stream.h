@@ -7,6 +7,7 @@
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/vector3.hpp>
 
+#include "gigant_city.h"
 #include "gigant_profile.h"
 #include "gigant_terrain_height.h"
 
@@ -60,6 +61,11 @@ public:
 	/// 以质量 Profile + 共享高度权威源初始化（线程池启动；只可调用一次）。
 	bool setup(const Ref<GigantQualityProfile> &p_profile, const Ref<GigantTerrainHeight> &p_height);
 
+	/// 接入 L1 五层城市生成（ADR-16 §10.3）：设置后 S0/S1 圈区块后台任务在烘焙
+	/// 高度清单的同时生成城市区块负载（纯数据，随 ready→主线程批量提交通路流转，
+	/// 进 LRU 缓存）。应在 setup 后、首个 set_center_global 前调用（已入队任务不追溯）。
+	void set_city_generator(const Ref<GigantCityGenerator> &p_gen);
+
 	/// 每帧传入参考点（主角/相机）全局位置（ADR-08 标准形）。
 	void set_center_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset);
 
@@ -81,14 +87,16 @@ public:
 	Dictionary get_ring_stats(int64_t p_ring) const;
 
 	/// 单区块状态：{ ring, active, wanted, cached, data_size, compute_usec, from_cache,
-	/// has_body, body_position }。
+	/// has_body, body_position, has_city, city_buildings, city_blocks, city_gen_usec }。
 	Dictionary get_chunk_info(int64_t p_ring, int64_t p_chunk_x, int64_t p_chunk_z) const;
 
 	/// 全局统计（ISS-06 证据与 LRU 断言）：{ threads, lru_cache_max, lru_cache_size,
 	/// lru_hits, lru_misses, lru_evictions, tasks_total, tasks_off_main,
 	/// commits_total, commits_on_main, batches, last_commit_mounted,
 	/// last_commit_unmounted, last_commit_usec, physics_map_writes,
-	/// physics_map_overwrites, pending_jobs, ready_backlog, pending_unloads, busy }。
+	/// physics_map_overwrites, pending_jobs, ready_backlog, pending_unloads, busy,
+	/// city_gen_enabled, city_chunks_total, city_buildings_total, city_blocks_total,
+	/// city_gen_usec_total, city_gen_usec_max }。
 	Dictionary get_stats() const;
 
 	// 虚函数覆写公开声明：godot-cpp 的 register_virtuals 需可访问（见 gigant_input.h 同例）。
@@ -119,12 +127,18 @@ private:
 		bool from_cache = false;
 		bool ran_off_main = false; ///< 负载烘焙的线程证据（进缓存保留，ISS-06 断言链）
 		StaticBody3D *body = nullptr; // 仅 RING_PHYSICS
+		Dictionary city; ///< 城市区块负载（S0/S1；无则无效）
+		bool has_city = false;
+		double city_usec = 0.0;
 	};
 
 	struct CacheEntry {
 		PackedFloat32Array data;
 		double compute_usec = 0.0;
 		bool ran_off_main = false;
+		Dictionary city;
+		bool has_city = false;
+		double city_usec = 0.0;
 		std::list<ChunkKey>::iterator lru_it;
 	};
 
@@ -134,6 +148,9 @@ private:
 		double compute_usec = 0.0;
 		bool ran_off_main = false;
 		bool from_cache = false;
+		Dictionary city;
+		bool has_city = false;
+		double city_usec = 0.0;
 	};
 
 	// ---- 线程池（纯数据计算；无 SceneTree 引用）----
@@ -167,8 +184,7 @@ private:
 	int64_t lru_hits = 0;
 	int64_t lru_misses = 0;
 	int64_t lru_evictions = 0;
-	void _cache_put(const ChunkKey &p_key, const PackedFloat32Array &p_data,
-			double p_usec, bool p_off_main);
+	void _cache_put(const ChunkKey &p_key, const ActiveChunk &p_chunk);
 	bool _cache_touch(const ChunkKey &p_key, JobResult &r_out);
 	void _cache_evict_to_cap();
 
@@ -201,11 +217,18 @@ private:
 	// ---- 内部 ----
 	bool initialized = false;
 	Ref<GigantTerrainHeight> height; ///< 共享高度权威源（后台线程只读采样）
+	Ref<GigantCityGenerator> city_gen; ///< L1 城市生成（后台线程 const 只读；ADR-16 §10）
 	int64_t loaded_total[4] = { 0, 0, 0, 0 };
 	int64_t unloaded_total[4] = { 0, 0, 0, 0 };
 	int64_t ring_cache_hits[4] = { 0, 0, 0, 0 };
 	int64_t ring_cache_misses[4] = { 0, 0, 0, 0 };
 	int64_t discarded_results = 0;
+	// 城市负载统计（ADR-16 §10.4；主线程提交路径累计）。
+	int64_t city_chunks_total = 0;
+	int64_t city_buildings_total = 0;
+	int64_t city_blocks_total = 0;
+	double city_gen_usec_total = 0.0;
+	double city_gen_usec_max = 0.0;
 
 	void _recompute_wanted_sets();
 	void _diff_ring(int64_t p_ring);

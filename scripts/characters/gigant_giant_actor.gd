@@ -158,30 +158,27 @@ func present(state: Dictionary, delta: float) -> void:
 	_proxy_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY if rig.root.visible else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	sitting_amount = _sit_amount(state)
 	var height_m := float(state["visual_scale"]) * 50.0
-	var holding: bool = state["gait_holding"]
-	if holding:
-		_gait_weight = 1.0
-	else:
-		_time += delta
-		var moving: bool = state["moving"]
-		var blend_rate := GAIT_START_BLEND_RATE if moving else GAIT_STOP_BLEND_RATE
-		_gait_weight = move_toward(_gait_weight, float(moving), delta * blend_rate)
+	# gba 步态没有相位冻结（ADR-21），L1 为空时这里也照常推进时钟与混合权重。
+	_time += delta
+	var moving: bool = state["moving"]
+	var blend_rate := GAIT_START_BLEND_RATE if moving else GAIT_STOP_BLEND_RATE
+	_gait_weight = move_toward(_gait_weight, float(moving), delta * blend_rate)
 	_gait = state["gait_phase"]
 	_tier = state["tier"]
 	if mode == GigantGiantSimulation.S0:
 		rig.root.scale = Vector3.ONE * height_m
-		_walk.sample(_gait)
+		_walk.sample(_gait, height_m, float(state["swing_window_s"]))
 		var authored := _pose(rig, state, _walk)
 		_aim_feet(state, height_m, authored)
-		rig.skeleton.advance(0.0 if holding else delta)
+		rig.skeleton.advance(delta)
 		_update_contacts()
 	else:
 		_clear_contacts()
 	if _distant.root.visible:
 		_distant.root.scale = Vector3.ONE * height_m
 		_distant_time += delta
-		if holding or _distant_time >= 0.08:
-			_distant_walk.sample(_gait)
+		if _distant_time >= 0.08:
+			_distant_walk.sample(_gait, height_m, float(state["swing_window_s"]))
 			_pose(_distant, state, _distant_walk)
 			_distant_time = 0.0
 
@@ -206,12 +203,9 @@ func _pose(target: Loader.Rig, state: Dictionary, walk: GbaWalk) -> bool:
 		animation = "walk"
 	if target.clips.has(animation):
 		var clip: StringName = target.clips[animation]
-		var holding_walk: bool = animation == "walk" and state["gait_holding"]
-		if target.player.assigned_animation != clip or (not target.player.is_playing() and not holding_walk):
+		if target.player.assigned_animation != clip or not target.player.is_playing():
 			sk.reset_bone_poses()
 			target.player.play(clip)
-		if holding_walk:
-			target.player.pause()
 		var length := target.player.get_animation(clip).length
 		var fraction := float(state["action_progress"])
 		if animation == "walk":

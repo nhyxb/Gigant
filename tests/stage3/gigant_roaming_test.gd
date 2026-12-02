@@ -164,7 +164,7 @@ func _test_river_crossing() -> void:
 	for tier in [0, 3]:
 		var giant := _giant(tier, Vector3(X, 0.0, START))
 		var profile := GigantGiantSimulation.get_profile(tier)
-		var average_speed: float = profile.active_walk_speed_mps / (1.0 + profile.apex_hold_s)
+		var average_speed: float = profile.active_walk_speed_mps
 		var deepest_river := 0.0
 		for frame in ceili((FAR_BANK - START + 5.0) / average_speed * 60.0):
 			giant.step_controlled(1.0 / 60.0, Vector2(0, 1))
@@ -194,43 +194,45 @@ func _test_river_crossing() -> void:
 	_expect(start.distance_to(end) < 0.01, "dry macro slope still blocks the giant")
 
 
-func _test_apex_timing() -> void:
+func _test_walk_clock() -> void:
+	# ADR-21：gba 的 L1 在顶点不停世界也不停相位，单步位移与地速只由身高决定。
+	# 逐档核对「地速、单步时长、顶点平台」三项，并用平台随体型单调变长确认体型律。
 	const DT := 0.005
 	var previous_hold := 0.0
 	for tier in range(GigantGiantSimulation.MAX_TIER + 1):
 		var giant := _giant(tier, Vector3.ZERO)
 		var profile := GigantGiantSimulation.get_profile(tier)
-		var hold: float = profile.apex_hold_s
+		var seconds: float = profile.cycle_seconds
+		var frames := ceili(seconds / DT)
 		var prior := giant.get_state()
-		var hold_frames := [0, 0]
-		var full_speed_frames := 0
-		var clean_freeze := true
-		for frame in ceili((2.0 + hold * 2.0 + 0.02) / DT):
-			var looking_during_hold: bool = hold_frames[0] == 2
-			giant.step_controlled(DT, Vector2.RIGHT if looking_during_hold else Vector2.DOWN)
+		var start := _relative(giant.get_state().position)
+		var phase_total := 0.0
+		var frozen := 0
+		for frame in frames:
+			giant.step_controlled(DT, Vector2.DOWN)
 			var state := giant.get_state()
 			if state.gait_holding:
-				var foot := 0 if float(state.gait_phase) < 0.5 else 1
-				hold_frames[foot] += 1
-				if prior.gait_holding:
-					clean_freeze = (clean_freeze and state.gait_phase == prior.gait_phase
-						and state.position == prior.position and state.yaw_radians == prior.yaw_radians)
-			elif not prior.gait_holding:
-				var phase_step := fposmod(float(state.gait_phase) - float(prior.gait_phase), 1.0)
-				var distance := _relative(state.position) - _relative(prior.position)
-				var horizontal := Vector2(distance.x, distance.z).length()
-				clean_freeze = (clean_freeze and absf(phase_step - DT / 2.0) < 0.000001
-					and absf(horizontal - profile.active_walk_speed_mps * DT) < 0.003)
-				full_speed_frames += 1
+				frozen += 1
+			phase_total += fposmod(float(state.gait_phase) - float(prior.gait_phase), 1.0)
 			prior = state
-		_expect(clean_freeze and full_speed_frames > 200 and hold > previous_hold
-			and absf(hold_frames[0] * DT - hold) <= DT
-			and absf(hold_frames[1] * DT - hold) <= DT,
-			"%.0f m has two complete holds at zero speed and the same active phase rate" % profile.height_m)
-		previous_hold = hold
-		if tier in [0, 3, 5, 6]:
-			print("[stage3-roaming] height=%.0fm pause=%.3fs / %.3fs active phase=0.5/s" %
-				[profile.height_m, hold_frames[0] * DT, hold_frames[1] * DT])
+		var elapsed := frames * DT
+		var moved := _relative(giant.get_state().position).distance_to(start)
+		var expected_speed: float = profile.active_walk_speed_mps
+		_expect(frozen == 0, "%.0f m never freezes the world at the apex" % profile.height_m)
+		_expect(absf(moved - expected_speed * elapsed) <= expected_speed * elapsed * 0.01,
+			"%.0f m walks at the gba speed law (%.2f m in %.3f s, expected %.2f m/s)" %
+			[profile.height_m, moved, elapsed, expected_speed])
+		_expect(absf(phase_total - elapsed / seconds) <= 0.02,
+			"%.0f m gait clock follows the gba step law (%.3f cycles, expected %.3f)" %
+			[profile.height_m, phase_total, elapsed / seconds])
+		_expect(absf(float(profile.step_seconds) - float(profile.stride_m) / expected_speed) < 0.000001
+			and profile.apex_hold_s > previous_hold,
+			"%.0f m step length, step clock and apex platform come from one size law" % profile.height_m)
+		previous_hold = profile.apex_hold_s
+		if tier in [0, 3, 6]:
+			print("[stage3-roaming] %.0f m stride=%.2f m step=%.3f s speed=%.2f m/s apex platform=%.3f s" %
+				[profile.height_m, float(profile.stride_m), float(profile.step_seconds), expected_speed,
+				float(profile.apex_hold_s)])
 
 
 func _test_scaling_and_scheduler() -> void:
@@ -305,7 +307,7 @@ func _run() -> void:
 	_test_boundary_and_lod()
 	_test_routes_and_actions()
 	_test_river_crossing()
-	_test_apex_timing()
+	_test_walk_clock()
 	_test_scaling_and_scheduler()
 	print("[stage3-roaming] ", "PASS" if _failures == 0 else "FAIL (%d)" % _failures)
 	quit(1 if _failures else 0)

@@ -176,12 +176,12 @@ func _run() -> void:
 	var swing_paths: Array[String] = []
 	if has_vrm:
 		swing_paths.append(vrm)
-	await _test_live_apex(swing_paths)
+	await _test_live_walk(swing_paths)
 	print("[stage3-sandbox] failures=", failures, " real_vrm=", has_vrm)
 	quit(0 if failures == 0 else 1)
 
 
-func _test_live_apex(paths: Array[String]) -> void:
+func _test_live_walk(paths: Array[String]) -> void:
 	const SEED := 20261204
 	var height := GigantTerrainHeight.new()
 	height.world_seed = SEED
@@ -196,117 +196,171 @@ func _test_live_apex(paths: Array[String]) -> void:
 	actor.setup(height, origin, paths, GigantWorldCore.new())
 	origin.register_node(actor)
 	var gait := GbaWalk.new(actor.rig)
-	var peak_y: Array[float] = [0.0, 0.0]
-	for index in range(1024):
-		gait.sample(float(index) / 1024.0)
-		for foot in 2:
-			peak_y[foot] = maxf(peak_y[foot], gait.sole(foot, Vector3.ZERO, 1.0, 0.16).y)
 	for tier in [0, 3, 5, 6]:
 		var sim := GigantGiantSimulation.new()
 		_expect(sim.setup(profile, height, city, SEED, tier, 0, 0, Vector3.ZERO), "live gait simulation setup")
-		await _check_apex_pose(actor, origin, sim, tier, GigantGiantSimulation.S0, peak_y)
+		await _check_walk_geometry(actor, origin, sim, tier, GigantGiantSimulation.S0, gait)
 	var far := GigantGiantSimulation.new()
 	_expect(far.setup(profile, height, city, SEED, 5, 0, 0, Vector3.ZERO), "distant gait simulation setup")
-	await _check_apex_pose(actor, origin, far, 5, GigantGiantSimulation.S1, peak_y)
+	await _check_walk_geometry(actor, origin, far, 5, GigantGiantSimulation.S1, gait)
 	actor.queue_free()
 	origin.queue_free()
 	await process_frame
 
 
-func _check_apex_pose(actor: Actor, origin: GigantFloatingOrigin, sim: GigantGiantSimulation,
-		tier: int, mode: int, peak_y: Array[float]) -> void:
+func _check_walk_geometry(actor: Actor, origin: GigantFloatingOrigin, sim: GigantGiantSimulation,
+		tier: int, mode: int, gait: GbaWalk) -> void:
+	# ADR-21：走完整表现链核对 gba 三个量——抬脚峰值、支撑脚不滑步（步幅×时钟一致）、
+	# 行走中重锚浮动原点后世界根位置连续。顶点不再冻结世界，故没有 hold 帧可数。
 	const DT := 1.0 / 60.0
 	var size := GigantGiantSimulation.get_profile(tier)
 	var body_m: float = size.height_m
+	var stride_m: float = size.stride_m
+	var speed_mps: float = size.active_walk_speed_mps
 	actor.commit_collision(size, tier + 1)
-	actor._gait_weight = 0.0
-	var rig := actor.rig if mode == GigantGiantSimulation.S0 else actor._distant
-	var walk := actor._walk if mode == GigantGiantSimulation.S0 else actor._distant_walk
-	var snapshots: Array = [[], []]
-	var sole_anchors: Array = [[], []]
-	var anchors: Array = [{}, {}]
-	var hold_frames := [0, 0]
-	var valid := true
-	for frame in ceili((2.0 + 2.0 * float(size.apex_hold_s) + 0.05) / DT):
+	actor._gait_weight = 1.0
+	var expected_lift := 0.0
+	for index in range(512):
+		gait.sample(float(index) / 512.0, body_m, float(size.swing_window_s))
+		for foot in 2:
+			expected_lift = maxf(expected_lift, gait.sole(foot, Vector3.ZERO, body_m, stride_m).y / body_m)
+	var lift := 0.0
+	# 支撑相滑移按「支撑脚世界位置的逐帧漂移速度」量，避免锚点跨步残留造成的假阳性。
+	var slip_drift: Array[float] = [0.0, 0.0]
+	var slip_seconds: Array[float] = [0.0, 0.0]
+	var previous_sole: Array[Vector3] = [Vector3.INF, Vector3.INF]
+	var stance: Array[bool] = [false, false]
+	var reanchored := false
+	var continuous := true
+	var previous_root := Vector3.ZERO
+	var frames := ceili(float(size.cycle_seconds) * 1.2 / DT)
+	for frame in frames:
 		sim.step_controlled(DT, Vector2.DOWN)
 		var state := sim.get_state()
 		state["simulation"] = mode
 		actor.present(state, DT)
 		await process_frame
-		if not state["gait_holding"]:
+		var root_world := _world_point(origin, actor.global_position)
+		if frame > 0:
+			var jump := root_world.distance_to(previous_root)
+			continuous = continuous and jump <= speed_mps * DT * 1.6 + 0.001
+		previous_root = root_world
+		if frame == frames / 2:
+			origin.update_reference_position(Vector3(700.0, 0.0, 0.0))
+			reanchored = true
+		if mode != GigantGiantSimulation.S0:
 			continue
-		var foot := 1 if float(state["gait_phase"]) < 0.5 else 0
-		var sample := walk.sole(foot, Vector3.ZERO, 1.0, 0.16)
-		valid = valid and absf(sample.y - peak_y[foot]) < 0.00002 and not walk.planted(foot)
-		var current: Array[Transform3D] = []
-		for bone in rig.skeleton.get_bone_count():
-			current.append(rig.skeleton.get_bone_global_pose(bone))
-		var world_root := origin.global_from_local(actor.global_position)
-		if snapshots[foot].is_empty():
-			snapshots[foot] = current
-			anchors[foot] = world_root
-		else:
-			var old_offset: Vector3 = anchors[foot]["offset"]
-			var new_offset: Vector3 = world_root["offset"]
-			valid = (valid and world_root["chunk_x"] == anchors[foot]["chunk_x"]
-				and world_root["chunk_z"] == anchors[foot]["chunk_z"] and old_offset.is_equal_approx(new_offset))
-			for bone in current.size():
-				valid = valid and current[bone].is_equal_approx(snapshots[foot][bone])
-		hold_frames[foot] += 1
-		if mode == GigantGiantSimulation.S0:
+		for foot in 2:
 			var solved: Dictionary = actor._solved[foot]
 			var sole: Vector3 = solved["sole"]
-			var lift := (sole.y - actor._ground_at(sole)) / body_m
-			valid = valid and bool(solved["reachable"]) and absf(lift - peak_y[foot]) < 0.001
-			for side in 2:
-				var at := origin.global_from_local(actor._solved[side]["sole"])
-				var world_sole: Vector3 = GigantWorldGrid.global_to_local(
-					at["chunk_x"], at["chunk_z"], at["offset"], 0, 0, Vector3.ZERO)
-				if hold_frames[foot] == 1:
-					sole_anchors[foot].append(world_sole)
-				else:
-					valid = valid and world_sole.distance_to(sole_anchors[foot][side]) < 0.002
-		if hold_frames[foot] == 4 and foot == 1:
-			origin.update_reference_position(Vector3(700.0, 0.0, 0.0))
-	_expect(valid and absf(hold_frames[0] * DT - size.apex_hold_s) <= DT
-		and absf(hold_frames[1] * DT - size.apex_hold_s) <= DT,
-		"%.0f m S%d freezes every bone and the world root at peak height for both feet" % [body_m, mode])
-	print("[stage3-sandbox] %.0fm S%d peak lift=%.5f whole-body hold frames L/R=%d/%d" %
-		[body_m, mode, peak_y.max(), hold_frames[0], hold_frames[1]])
+			lift = maxf(lift, (sole.y - actor._ground_at(sole)) / body_m)
+			var world := _world_point(origin, sole)
+			# 每次 commit_collision 会瞬时换身高，前几帧与跳变帧不计入滑移。
+			var moved := 0.0
+			if previous_sole[foot] != Vector3.INF:
+				moved = Vector2(world.x - previous_sole[foot].x, world.z - previous_sole[foot].z).length()
+			var settled := frame > 8 and moved <= speed_mps * DT * 6.0
+			if bool(solved.get("grounded", false)):
+				if stance[foot] and previous_sole[foot] != Vector3.INF and settled:
+					slip_drift[foot] += moved
+					slip_seconds[foot] += DT
+				stance[foot] = true
+			else:
+				stance[foot] = false
+			previous_sole[foot] = world
+	var worst_slip := 0.0
+	for foot in 2:
+		if slip_seconds[foot] > 0.0:
+			worst_slip = maxf(worst_slip, slip_drift[foot] / slip_seconds[foot])
+	_expect(reanchored and continuous, "%.0f m S%d keeps the world root continuous across a re-anchor" % [body_m, mode])
+	if mode == GigantGiantSimulation.S0:
+		_expect(absf(lift - expected_lift) < 0.004,
+			"%.0f m S0 lifts the sole to the sampled gba peak (%.4f vs %.4f)" % [body_m, lift, expected_lift])
+		_expect(worst_slip <= speed_mps * 0.05,
+			"%.0f m S0 stance foot holds its world spot (drift %.2f m/s of %.2f m/s walk)" %
+			[body_m, worst_slip, speed_mps])
+		print("[stage3-sandbox] %.0fm S%d peak lift=%.4f stance drift=%.2f m/s (walk %.2f m/s, step %.2f m)" %
+			[body_m, mode, lift, worst_slip, speed_mps, stride_m])
+	else:
+		print("[stage3-sandbox] %.0fm S%d world root continuous across re-anchor" % [body_m, mode])
+
+
+func _world_point(origin: GigantFloatingOrigin, local: Vector3) -> Vector3:
+	var at := origin.global_from_local(local)
+	var offset: Vector3 = at["offset"]
+	return Vector3(float(at["chunk_x"]) * 64.0 + offset.x, offset.y, float(at["chunk_z"]) * 64.0 + offset.z)
 
 
 func _test_scaled_gait() -> void:
+	# ADR-21 R2：腿部动作以 50 m 档为基准。七档的抬脚/摆腿/落脚实际时长与归一化角度曲线一致，
+	# 只有顶点悬停随体型变长，且悬停期间髋、膝角度真正静止。
 	var rig := Loader.make_whitebox()
 	root.add_child(rig.root)
 	var gait := GbaWalk.new(rig)
-	var baseline: Array[Vector3] = []
+	var samples := 1024
+	var swing_span := 1.0 - 0.60
+	var baseline := Vector2.ZERO
+	var reference_rate := 0.0
 	for tier in range(GigantGiantSimulation.MAX_TIER + 1):
 		var profile := GigantGiantSimulation.get_profile(tier)
 		var height_m: float = profile.height_m
 		var stride_m: float = profile.stride_m
-		var error := 0.0
-		var horizontal := 0.0
+		var window: float = profile.swing_window_s
+		var cycle: float = profile.cycle_seconds
 		var lift := 0.0
-		var lowest_apex := INF
-		for sample in 48:
-			var phase := float(sample) / 48.0
-			gait.sample(phase)
+		var reach := 0.0
+		var sway := 0.0
+		for sample in samples + 1:
+			var phase := float(sample) / float(samples)
+			gait.sample(phase, height_m, window)
+			gait.apply(1.0)
 			for foot in 2:
-				var normalized := gait.sole(foot, Vector3.ZERO, height_m, stride_m) / height_m
-				if tier == 0:
-					baseline.append(normalized)
-				else:
-					error = maxf(error, normalized.distance_to(baseline[sample * 2 + foot]))
-				horizontal = maxf(horizontal, absf(normalized.z))
-				lift = maxf(lift, normalized.y)
-				var half_phase := phase - (0.5 if foot == 0 else 0.0)
-				if half_phase >= 0.27 and half_phase <= 0.40:
-					lowest_apex = minf(lowest_apex, normalized.y)
-		_expect(lowest_apex >= lift - 0.0001, "the retimed segment stays at peak lift for both feet")
-		_expect(error < 0.00001 and horizontal > 0.05 and lift > 0.1,
-			"%.0f m walk uses the 50 m relative stride and lift (error=%.4f)" % [height_m, error])
-		if tier == 0 or tier == 5:
-			print("[stage3-sandbox] %.0f m gait: fore-aft/height=%.4f lift/height=%.4f" % [height_m, horizontal, lift])
+				var sole := gait.sole(foot, Vector3.ZERO, height_m, stride_m) / height_m
+				lift = maxf(lift, sole.y)
+				reach = maxf(reach, absf(sole.z))
+			sway = maxf(sway, absf(gait.pelvis_offset().x))
+		# 摆动窗口内逐点量髋/膝角速度：抬脚段的速度应跨档一致，悬停段应为 0。
+		var step_seconds := cycle * swing_span / float(samples)
+		var hip_previous := NAN
+		var knee_previous := NAN
+		var static_seconds := 0.0
+		var hip_rate := 0.0
+		var knee_rate := 0.0
+		for sample in samples + 1:
+			var phase := 0.60 + swing_span * float(sample) / float(samples)
+			gait.sample(phase, height_m, window)
+			gait.apply(1.0)
+			var hip: Vector3 = rig.skeleton.get_bone_global_pose(rig.bones["leftUpperLeg"]).origin
+			var knee: Vector3 = rig.skeleton.get_bone_global_pose(rig.bones["leftLowerLeg"]).origin
+			var ankle: Vector3 = rig.skeleton.get_bone_global_pose(rig.bones["leftFoot"]).origin
+			var hip_angle := rad_to_deg((knee - hip).angle_to(Vector3.DOWN))
+			var knee_angle := rad_to_deg((knee - hip).angle_to(ankle - knee))
+			if not is_nan(hip_previous):
+				hip_rate = maxf(hip_rate, absf(hip_angle - hip_previous) / step_seconds)
+				knee_rate = maxf(knee_rate, absf(knee_angle - knee_previous) / step_seconds)
+				if absf(hip_angle - hip_previous) / step_seconds < 1.0:
+					static_seconds += step_seconds
+			hip_previous = hip_angle
+			knee_previous = knee_angle
+		if tier == 0:
+			baseline = Vector2(lift, reach)
+			reference_rate = hip_rate
+		_expect(absf(lift - baseline.x) < 0.002 and absf(reach - baseline.y) < 0.008,
+			"%.0f m swing keeps the 50 m relative lift and reach (%.4f/%.4f)" % [height_m, lift, reach])
+		_expect(hip_rate <= reference_rate * 1.02 + 1.0 and knee_rate <= reference_rate * 3.0 + 1.0,
+			"%.0f m leg motion is not stretched (hip %.1f deg/s vs %.1f)" % [height_m, hip_rate, reference_rate])
+		var expected_hold: float = window - float(GigantGiantSimulation.get_profile(0).swing_window_s)
+		_expect(absf(static_seconds - expected_hold) < 0.05,
+			"%.0f m holds the leg still for the size-scaled hover (%.3f s, expected %.3f s)" %
+			[height_m, static_seconds, expected_hold])
+		var ratio: float = height_m / 25.2
+		var sway_scale := clampf(pow(3.5 / ratio, 0.62), 0.30, 1.0)
+		var expected_sway: float = 0.058 / 1.7047 * lerpf(0.62, 1.0, sway_scale)
+		_expect(absf(sway - expected_sway) < 0.0015,
+			"%.0f m pelvis sway follows the gba size curve (%.4f vs %.4f of height)" %
+			[height_m, sway, expected_sway])
+		print("[stage3-sandbox] %.0f m gait: lift/height=%.4f reach=%.4f sway=%.4f hover=%.3fs hip=%.1f deg/s (window %.3f s)" %
+			[height_m, lift, reach, sway, static_seconds, hip_rate, window])
 	rig.root.queue_free()
 
 

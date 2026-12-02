@@ -6,6 +6,7 @@
 - 架构决策基线：[巨人架构评审.md](巨人架构评审.md)
 - 设计基线：[Godot 4 无限单巨人游戏设计文档（v3.3）](<Godot 4 无限单巨人游戏设计文档（v3.2）.md>)
 - 跨尺度世界表达：[ADR-20](docs/adr/ADR-20-multiscale-world-representation.md)
+- 巨人步态等价迁移：[ADR-21](docs/adr/ADR-21-gba-walk-equivalence.md)
 - 构建管线决策：[docs/adr/ADR-07-gdextension-build-pipeline.md](docs/adr/ADR-07-gdextension-build-pipeline.md)
 - 许可证：[MIT](LICENSE)
 
@@ -17,7 +18,7 @@
 | :-- | :-- |
 | 源码 | C++ GDExtension（`src/`、`SConstruct`、`gigant.gdextension`）、GDScript 胶水与测试（`scripts/`、`scenes/`、`tests/`） |
 | 配置与纯数据 | `project.godot`、`export_presets.cfg`、双端质量 Profile JSON、地形 shader、Environment 资源、仅含骨骼关键帧的步态库 `data/animations/gba_walk.res`（**不含模型/贴图/音频**） |
-| 文档 | `AGENTS.md`、架构评审、设计文档 v3.3、ADR-05 至 ADR-20 及阶段 4 第一步实施附录 |
+| 文档 | `AGENTS.md`、架构评审、设计文档 v3.3、ADR-05 至 ADR-21 及阶段 4 第一步实施附录 |
 
 | 排除 | 原因 |
 | :-- | :-- |
@@ -134,7 +135,7 @@ Gigant/
 ├── scenes/main/main.tscn           # 主场景：Main(Node3D) + CppProbe(GigantTestNode)
 ├── tests/smoke/                    # headless 冒烟断言（退出码 0/1；共 9 项：5 项阶段 1 + profile/terrain/stream 阶段 2 第一步 + city 阶段 2 第二步）
 ├── tests/pocs/                     # 阶段 1 PoC-01~04（入口 UI / 基准 / 可视模式 + 真机验收数据，见 tests/pocs/README.md）
-├── docs/adr/                       # 决策记录（ADR-05 至 ADR-20，含阶段 4 第一步实施附录）
+├── docs/adr/                       # 决策记录（ADR-05 至 ADR-21，含阶段 4 第一步实施附录）
 ├── thirdparty/godot-cpp            # git submodule（固定提交）
 └── bin/                            # 构建产物（gitignore）：libgigant.<platform>.<target>.<arch>.so
 ```

@@ -3,7 +3,9 @@ extends SceneTree
 ##   --script "$PWD/scripts/tools/bake_gba_walk.gd" -- "$PWD/data/animations/gba_walk.res"
 
 const DT := 1.0 / 60.0
-const HEIGHTS := [50, 100, 200]
+## 档位与 L1 的 tier 一一对应（50 m 起逐档翻倍，见 ADR-21）。
+## 每个档位都要单独烘焙：gba 的顶点平台比例与上体侧摆随体型变化，相位→姿态映射不是同一张表。
+const HEIGHTS := [50, 100, 200, 400, 800, 1600, 3200]
 const TO_FORWARD := Basis(Vector3.UP, PI)
 const TORSO := {
 	"hips": "spine", "spine": "spine.001", "chest": "spine.002",
@@ -107,7 +109,8 @@ func _capture(source: CharacterBody3D, skeleton: Skeleton3D, slots: Dictionary, 
 	var wraps := 0
 	var capture_start := Vector3.ZERO
 	var count := 0
-	for frame in 1500:
+	# 5 个循环的等待在 3,200 m 档需要约 2,300 帧固定步进。
+	for frame in 4200:
 		await physics_frame
 		source.velocity = Vector3(0.0, -2.0, -speed)
 		source.move_and_slide()

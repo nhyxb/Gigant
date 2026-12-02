@@ -18,11 +18,20 @@ constexpr double TURN_RATE = 1.25; // rad/s
 constexpr double HALF_TURN = 3.14159265358979323846;
 constexpr double SIT_SECONDS = 0.9;
 constexpr double RISE_SECONDS = 0.75;
-// Last peak-height samples before the right and left soles descend in gba's 50 m clip.
-constexpr double APEX_PHASES[] = {0.40598744153976, 0.89940458536148};
-constexpr double REFERENCE_HALF_STEP_SECONDS = 1.0;
-constexpr double BASE_APEX_HOLD_SECONDS = 0.26;
-constexpr double APEX_TIMING_SHARE = 0.80;
+
+// gba (Scalebreaker) 原始行走步态基线，逐项镜像 scenes/giant_visual.gd 与 rust/src/rules.rs。
+// 见 docs/adr/ADR-21-gba-walk-equivalence.md。
+constexpr double GBA_DRIVER_HEIGHT = 1.7047; // 模型静止身高，也是烘焙剪辑的归一化除数
+constexpr double GBA_REFERENCE_HEIGHT = 25.2; // GIANT_START_HEIGHT：体型比 R = 身高 / 25.2
+constexpr double GBA_HALF_STEP = 0.285; // HALF_STEP
+constexpr double GBA_CONTACT_FRACTION = 0.60; // CONTACT_FRACTION：支撑相占一个循环的比例
+constexpr double GBA_SWING_LIFT_SECONDS = 0.42; // SWING_LIFT_SECONDS
+constexpr double GBA_SWING_STRIKE_SECONDS = 0.26; // SWING_STRIKE_SECONDS
+constexpr double GBA_SWING_HOLD_BASE_SECONDS = 0.30; // SWING_HOLD_BASE_SECONDS
+constexpr double GBA_SWING_HOLD_PER_SQRT = 1.18; // SWING_HOLD_PER_SQRT
+constexpr double GBA_GIANT_WALK = 7.0; // rules.rs::GIANT_WALK（玩家巨人）
+// 落脚鞋底侧向偏移 / 身高，取自烘焙轨迹实测（静止踝位 0.0425，落脚 0.0420）。
+constexpr double GBA_SOLE_LATERAL_RATIO = 0.0420;
 
 Vector2 heading(double p_yaw) {
 	return Vector2(std::sin(p_yaw), std::cos(p_yaw));
@@ -32,12 +41,65 @@ double yaw_of(const Vector2 &p_direction) {
 	return std::atan2(p_direction.x, p_direction.y);
 }
 
+double gba_body_ratio(double p_height) {
+	return p_height / GBA_REFERENCE_HEIGHT;
+}
+
+/// 顶点平台时长（模型时钟），镜像 giant_visual.gd::_swing_hold_seconds。
+double gba_swing_hold_seconds(double p_ratio) {
+	const double span = std::sqrt(30.0) - 1.0;
+	return GBA_SWING_HOLD_BASE_SECONDS +
+			GBA_SWING_HOLD_PER_SQRT * std::max(std::sqrt(p_ratio) - 1.0, 0.0) / span;
+}
+
+/// 抬脚 + 顶点平台 + 落脚的总模型时钟，镜像 _swing_total_seconds。
+double gba_swing_clock_seconds(double p_ratio) {
+	return GBA_SWING_LIFT_SECONDS + gba_swing_hold_seconds(p_ratio) + GBA_SWING_STRIKE_SECONDS;
+}
+
+/// 镜像 rules.rs::giant_size_speed_factor：体型比不超过 1 时按比例，其上按时钟比增长。
+double gba_size_speed_factor(double p_ratio) {
+	return p_ratio <= 1.0 ? p_ratio
+						  : p_ratio * gba_swing_clock_seconds(1.0) / gba_swing_clock_seconds(p_ratio);
+}
+
+/// 单步位移：HALF_STEP·S / CONTACT_FRACTION（gba 的 _rest_ankle_world 前向伸展）。
+double gba_step_advance_m(double p_height) {
+	return GBA_HALF_STEP * (p_height / GBA_DRIVER_HEIGHT) / GBA_CONTACT_FRACTION;
+}
+
+/// gba 地速：GIANT_WALK（或 AI_WALK）· R · T(1) / T(R)。
+double gba_walk_speed_mps(double p_height, double p_base_speed) {
+	return p_base_speed * gba_size_speed_factor(gba_body_ratio(p_height));
+}
+
+/// 一个完整循环（左右各一步）的真实秒数。
+double gba_cycle_seconds(double p_height) {
+	return 2.0 * gba_step_advance_m(p_height) / gba_walk_speed_mps(p_height, GBA_GIANT_WALK);
+}
+
+/// 摆动窗口内某段模型时钟换算成真实秒数：窗口占循环 40%，窗口内按 T(R) 归一。
+double gba_swing_segment_seconds(double p_height, double p_model_seconds) {
+	const double clock = gba_swing_clock_seconds(gba_body_ratio(p_height));
+	if (clock <= 0.0) {
+		return 0.0;
+	}
+	return (1.0 - GBA_CONTACT_FRACTION) * p_model_seconds * gba_cycle_seconds(p_height) / clock;
+}
+
+/// 顶点平台的真实秒数：脚在轨迹最高点悬停的那一段。
+double gba_apex_platform_seconds(double p_height) {
+	return gba_swing_segment_seconds(p_height, gba_swing_hold_seconds(gba_body_ratio(p_height)));
+}
+
 } // namespace
 
+// stride / speed 两列只作说明：profile_for() 一律按 ADR-21 的 gba 公式由身高重算，
+// 因此上表新增档位无需手工维护步幅和地速。
 const GigantGiantSimulation::SizeProfile GigantGiantSimulation::profiles[] = {
-	{50, 7.2, 2.9, 8, 8, 47, 75, 512, 1200, 1750, 22},
-	{100, 14.3, 5.8, 16, 14, 94, 78, 768, 2400, 3500, 48},
-	{200, 28.5, 11.5, 32, 24, 188, 82, 1024, 4800, 7000, 100},
+	{50, 7.2, 2.9, 13.9321, 12.5124, 47, 75, 512, 1200, 1750, 22},
+	{100, 14.3, 5.8, 27.8642, 21.8607, 94, 78, 768, 2400, 3500, 48},
+	{200, 28.5, 11.5, 55.7285, 37.2882, 188, 82, 1024, 4800, 7000, 100},
 };
 
 bool GigantGiantSimulation::valid_tier(int64_t p_tier) {
@@ -48,7 +110,11 @@ bool GigantGiantSimulation::valid_tier(int64_t p_tier) {
 GigantGiantSimulation::SizeProfile GigantGiantSimulation::profile_for(int64_t p_tier) {
 	const int64_t last = int64_t(std::size(profiles)) - 1;
 	if (p_tier <= last) {
-		return profiles[p_tier];
+		SizeProfile p = profiles[std::max<int64_t>(p_tier, 0)];
+		// gba 步态：单步位移与地速只由身高决定，任何档位同一条公式。
+		p.stride = gba_step_advance_m(p.height);
+		p.speed = gba_walk_speed_mps(p.height, GBA_GIANT_WALK);
+		return p;
 	}
 	const int up = int(p_tier - last);
 	const double factor = std::ldexp(1.0, up);
@@ -66,6 +132,8 @@ GigantGiantSimulation::SizeProfile GigantGiantSimulation::profile_for(int64_t p_
 	p.s1 *= factor;
 	p.roam *= factor;
 	p.shock *= factor;
+	p.stride = gba_step_advance_m(p.height);
+	p.speed = gba_walk_speed_mps(p.height, GBA_GIANT_WALK);
 	return p;
 }
 
@@ -148,10 +216,6 @@ bool GigantGiantSimulation::request_tier_step(int64_t p_direction, double p_dura
 
 void GigantGiantSimulation::set_action(Action p_action) {
 	action = p_action;
-	if (p_action != WALKING) {
-		gait_hold_remaining = 0.0;
-		gait_holding = false;
-	}
 	if (p_action == SITTING) {
 		seat_committed = false;
 	}
@@ -266,8 +330,7 @@ void GigantGiantSimulation::choose_waypoint() {
 void GigantGiantSimulation::simulate(double p_delta, bool p_attack_locked) {
 	++ticks;
 	moving = false;
-	p_delta = consume_gait_hold(p_delta);
-	if (p_delta == 0.0) {
+	if (p_delta <= 0.0) {
 		return;
 	}
 	action_elapsed += p_delta;
@@ -310,7 +373,9 @@ void GigantGiantSimulation::simulate(double p_delta, bool p_attack_locked) {
 		return;
 	}
 
-	const double speed = profile.stride / REFERENCE_HALF_STEP_SECONDS * (distance > profile.roam
+	// gba 的 AI_WALK（6.5）只用于对手巨人；本局唯一的巨人就是玩家的巨人，
+	// 所以远处漫游与近处操控共用同一条 GIANT_WALK 速度律，跨 S0/S1/S2 边界不变速。
+	const double speed = gba_walk_speed_mps(profile.height, GBA_GIANT_WALK) * (distance > profile.roam
 			? 1.0 + std::min((distance - profile.roam) / profile.roam, 1.0) : 1.0);
 	const double step_length = speed * p_delta;
 	Vector2 desired;
@@ -357,8 +422,7 @@ void GigantGiantSimulation::simulate(double p_delta, bool p_attack_locked) {
 void GigantGiantSimulation::simulate_controlled(double p_delta, const Vector2 &p_move) {
 	++ticks;
 	moving = false;
-	p_delta = consume_gait_hold(p_delta);
-	if (p_delta == 0.0) {
+	if (p_delta <= 0.0) {
 		return;
 	}
 	action_elapsed += p_delta;
@@ -373,65 +437,35 @@ void GigantGiantSimulation::simulate_controlled(double p_delta, const Vector2 &p
 	yaw = std::remainder(yaw + std::clamp(turn, -TURN_RATE * p_delta, TURN_RATE * p_delta), 2.0 * HALF_TURN);
 	const Vector2 facing = heading(yaw);
 	const double alignment = std::max(double(facing.dot(p_move)), 0.0);
-	const double speed = profile_for(tier).stride / REFERENCE_HALF_STEP_SECONDS;
+	const double speed = gba_walk_speed_mps(profile_for(tier).height, GBA_GIANT_WALK);
 	advance_walk(p_delta, facing, speed * alignment, !can_attack(), false);
-}
-
-double GigantGiantSimulation::apex_hold_seconds(const SizeProfile &p_profile) {
-	const double additional = p_profile.stride / p_profile.speed - REFERENCE_HALF_STEP_SECONDS;
-	return BASE_APEX_HOLD_SECONDS + std::max(0.0, additional) * APEX_TIMING_SHARE;
-}
-
-double GigantGiantSimulation::consume_gait_hold(double p_seconds) {
-	const double paused = std::min(p_seconds, gait_hold_remaining);
-	gait_hold_remaining -= paused;
-	gait_holding = paused > 0.0 && p_seconds <= paused;
-	return p_seconds - paused;
 }
 
 bool GigantGiantSimulation::advance_walk(double p_seconds, const Vector2 &p_facing, double p_speed,
 		bool p_locked, bool p_limit_roaming) {
+	// gba 在顶点不停世界也不停相位：脚在轨迹平台悬停，身体照原速前进。
+	// 因此这里只有一次位移积分，相位推进与地速都由 progress_contacts() 承担。
 	if (p_speed <= 0.0 || blocked_heading.dot(p_facing) > 0.62) {
 		return false;
 	}
 	const SizeProfile profile = profile_for(tier);
-	while (p_seconds > 1e-9) {
-		const double apex = APEX_PHASES[next_apex];
-		double phase_to_apex = apex - gait_phase;
-		if (phase_to_apex < 0.0) {
-			phase_to_apex += 1.0;
-		}
-		const double distance_to_apex = phase_to_apex * 2.0 * profile.stride;
-		const bool reaches_apex = p_speed * p_seconds >= distance_to_apex;
-		const double distance = reaches_apex ? distance_to_apex : p_speed * p_seconds;
-		const Vector2 delta = p_facing * distance;
-		if (p_limit_roaming) {
-			const Vector2 radial = difference(giant, player);
-			if ((radial + delta).length() > std::max(profile.roam - 0.01, double(radial.length()))) {
-				return false;
-			}
-		}
-		if (!traversable(delta)) {
+	const double distance = p_speed * p_seconds;
+	const Vector2 delta = p_facing * distance;
+	if (p_limit_roaming) {
+		const Vector2 radial = difference(giant, player);
+		if ((radial + delta).length() > std::max(profile.roam - 0.01, double(radial.length()))) {
 			return false;
 		}
-		if (distance > 0.0) {
-			giant.x += delta.x;
-			giant.z += delta.y;
-			gigant::grid::normalize(giant.chunk_x, giant.chunk_z, giant.x, giant.z);
-			giant.y = height->sample_world_base(world_x(giant), world_z(giant));
-			moving = true;
-			progress_contacts(distance, p_locked);
-		}
-		if (!reaches_apex) {
-			return true;
-		}
-		gait_phase = apex;
-		next_apex = 1 - next_apex;
-		gait_hold_remaining = apex_hold_seconds(profile);
-		const double time_left = p_seconds - distance / p_speed;
-		p_seconds = consume_gait_hold(time_left);
-		gait_holding = p_seconds <= 1e-9;
 	}
+	if (!traversable(delta)) {
+		return false;
+	}
+	giant.x += delta.x;
+	giant.z += delta.y;
+	gigant::grid::normalize(giant.chunk_x, giant.chunk_z, giant.x, giant.z);
+	giant.y = height->sample_world_base(world_x(giant), world_z(giant));
+	moving = true;
+	progress_contacts(distance, p_locked);
 	return true;
 }
 
@@ -479,8 +513,11 @@ void GigantGiantSimulation::logical_contact(int64_t p_kind) {
 	const auto p = profile_for(tier);
 	const Vector2 facing = heading(yaw);
 	const Vector2 right(facing.y, -facing.x);
+	// 落脚点取 gba 的摆动目标：前向 HALF_STEP·S（即 CONTACT_FRACTION·单步位移），
+	// 侧向 ±0.042·身高（烘焙鞋底轨迹实测），而不是此前的旧近似值。
 	const Vector2 offset = p_kind == gigant::SIT_DOWN ? facing * (-p.height * 0.04) :
-			facing * (p.stride * 0.30) + right * (p.height * (p_kind == gigant::LEFT_FOOT ? 0.085 : -0.085));
+			facing * (p.stride * GBA_CONTACT_FRACTION) +
+			right * (p.height * (p_kind == gigant::LEFT_FOOT ? GBA_SOLE_LATERAL_RATIO : -GBA_SOLE_LATERAL_RATIO));
 	Position point = giant;
 	point.x += offset.x;
 	point.z += offset.y;
@@ -600,8 +637,15 @@ Dictionary GigantGiantSimulation::get_profile(int64_t p_tier) {
 	data["seat_width_m"] = profile.seat_width();
 	data["stride_m"] = profile.stride;
 	data["speed_mps"] = profile.speed;
-	data["active_walk_speed_mps"] = profile.stride / REFERENCE_HALF_STEP_SECONDS;
-	data["apex_hold_s"] = apex_hold_seconds(profile);
+	data["active_walk_speed_mps"] = profile.speed;
+	data["step_seconds"] = profile.stride / profile.speed;
+	data["cycle_seconds"] = gba_cycle_seconds(profile.height);
+	// 顶点平台的真实秒数（烘焙轨迹即按此比例保持，L1 不停世界）。
+	data["apex_hold_s"] = gba_apex_platform_seconds(profile.height);
+	// 模型时钟下的摆动三段与窗口宽度，供测试与调试对表。
+	data["swing_lift_s"] = gba_swing_segment_seconds(profile.height, GBA_SWING_LIFT_SECONDS);
+	data["swing_strike_s"] = gba_swing_segment_seconds(profile.height, GBA_SWING_STRIKE_SECONDS);
+	data["swing_window_s"] = (1.0 - GBA_CONTACT_FRACTION) * gba_cycle_seconds(profile.height);
 	data["camera_height_m"] = profile.camera_y;
 	data["camera_fov_degrees"] = profile.fov;
 	data["s0_radius_m"] = profile.s0;
@@ -627,7 +671,8 @@ Dictionary GigantGiantSimulation::get_state() const {
 	data["target_height_m"] = to.height;
 	data["can_increase_tier"] = valid_tier(tier + 1);
 	data["gait_phase"] = gait_phase;
-	data["gait_holding"] = gait_holding;
+	// gba 步态没有相位冻结；保留键让既有表现层走同一条正常播放路径。
+	data["gait_holding"] = false;
 	data["simulation"] = simulation;
 	data["simulation_ticks"] = ticks;
 	data["action"] = action;
@@ -646,6 +691,8 @@ Dictionary GigantGiantSimulation::get_state() const {
 	data["camera_fov_degrees"] = interpolate(from.fov, to.fov);
 	data["visual_stride_m"] = interpolate(from.stride, to.stride);
 	data["visual_speed_mps"] = interpolate(from.speed, to.speed);
+	// 摆动窗口的真实秒数，采样器用它把「50 m 基准动作 + 随体型延长的顶点悬停」排进窗口（ADR-21 R2）。
+	data["swing_window_s"] = (1.0 - GBA_CONTACT_FRACTION) * gba_cycle_seconds(interpolate(from.height, to.height));
 	return data;
 }
 

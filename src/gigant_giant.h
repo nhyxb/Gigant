@@ -67,19 +67,14 @@ private:
 	Ref<GigantWorldCore> world_core;
 	double gait_distance = 0.0;
 	double gait_phase = 0.0;
-	double gait_hold_remaining = 0.0;
-	int next_apex = 0; // right, then left
-	bool gait_holding = false;
 	std::array<double, 2> strike_distance{{-1e9, -1e9}};
 	bool seat_committed = false;
 	int64_t contact_token = 0;
 	Vector2 blocked_heading;
 	Position blocked_at;
 
-	double consume_gait_hold(double p_seconds);
 	bool advance_walk(double p_seconds, const Vector2 &p_facing, double p_speed,
 			bool p_locked, bool p_limit_roaming);
-	static double apex_hold_seconds(const SizeProfile &p_profile);
 	void progress_contacts(double p_delta_m, bool p_locked);
 	void logical_contact(int64_t p_kind);
 	void submit_contact(int64_t p_kind, const Position &p_position, double p_yaw);

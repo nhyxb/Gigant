@@ -1,6 +1,6 @@
 # ADR-12: 阶段 1 PoC-01 / PoC-02 / PoC-03 正式排期与执行框架
 
-- **状态**：已采纳（Accepted）——本次排期执行
+- **状态**：已采纳（Accepted）——本次排期执行；阶段 1 关门归档更新（2026-12-02）：PoC-01 / 02 / 03 已完成 Android 真机验收（01 FAIL / 02 PASS / 03 PASS，数据回填见 `tests/pocs/README.md`）；ADR-05 已依 §4 裁定条件与真机数据终裁**方案 B**并冻结（见 [ADR-05](ADR-05-footprint-physics-route.md)）
 - **决策日期**：阶段 1 第三步（PoC 排期）实施时
 - **上游基线**：AGENTS.md §4 / §5；《Godot 4 无限单巨人游戏设计文档（v3.2）》第六章（阶段 1）、第七章（H1–H4 与 PoC 验收标准）、第八章（ADR-05 / ISS-06）；《巨人架构评审.md》ADR-01 / ADR-03 / ADR-05；ADR-07 ~ ADR-11
 - **范围**：仅 PoC-01 / PoC-02 / PoC-03 的排期、红线、数据分工与交付方式。**不执行 PoC-04（Clipmap VTF / 验证 H2）**，不实现任何正式游戏玩法。

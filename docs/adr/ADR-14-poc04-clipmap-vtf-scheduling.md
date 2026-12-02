@@ -1,6 +1,6 @@
 # ADR-14: PoC-04 自研 2.5D Clipmap + VTF 正式排期（验证 H2）
 
-- **状态**：已采纳（Accepted）——本次排期执行（ADR-06 §6 预留的"动工前另立排期决策"即本文件）
+- **状态**：已采纳（Accepted）——本次排期执行（ADR-06 §6 预留的"动工前另立排期决策"即本文件）；执行完毕：PoC-04 已于 2026-12-02 通过 Android 真机验收（红线 ①–⑤ 全 PASS，H2 关闭；数据回填见 `tests/pocs/README.md`，路线关门记录见 ADR-06 §7；同日 ADR-05 终裁方案 B，见 [ADR-05](ADR-05-footprint-physics-route.md)）
 - **决策日期**：2026-12-02（阶段 1 第五步：PoC-04 排期与实施）
 - **上游基线**：AGENTS.md §2 / §3 / §4 / §5；ADR-06（方案 A 裁定 + §5 PoC-04 最小验证范围与红线 ①–⑤）；
   ADR-07（双端构建管线）、ADR-08（int64 区块坐标）、ADR-09（格点哈希噪声）、ADR-10（GigantFloatingOrigin

@@ -9,15 +9,35 @@
 
 ## 当前进度
 
-阶段 1 第一步（GDExtension 构建管线 + 双端交叉编译 + 最小冒烟节点）与第二步
-（大世界坐标 / 格点哈希噪声 / 浮动原点 / 统一输入）已完成；
-第三步已按正式排期执行 **PoC-01 / PoC-02 / PoC-03**（决策与红线见
-[ADR-12](docs/adr/ADR-12-poc010203-scheduling.md)，Linux 实测数据与真机运行方式见
-[tests/pocs/README.md](tests/pocs/README.md)；ADR-05 待 Android 真机数据回填后裁定）。
-第四步已完成 **ADR-06 技术刺探**（Terrain3D 兼容性评估，结论与 PoC-04 最小验证范围见
-[ADR-06](docs/adr/ADR-06-2.5d-terrain-route.md)：推荐自研 2.5D Clipmap，Terrain3D 存在
-浮动原点/无限世界硬阻塞，不引入主工程）。
-**未实现任何游戏玩法，未执行 PoC-04**（对齐 AGENTS.md §4 阶段纪律）。
+**阶段 1 已正式关门（2026-12-02，架构决策冻结）**。五步全部完成：第一步
+（GDExtension 构建管线 + 双端交叉编译 + 最小冒烟节点）与第二步（大世界坐标 /
+格点哈希噪声 / 浮动原点 / 统一输入）；第三步按正式排期执行 **PoC-01 / PoC-02 / PoC-03**
+（决策与红线见 [ADR-12](docs/adr/ADR-12-poc010203-scheduling.md)）；第四步完成
+**ADR-06 技术刺探**（Terrain3D 兼容性评估，结论与 PoC-04 最小验证范围见
+[ADR-06](docs/adr/ADR-06-2.5d-terrain-route.md)：裁定自研 2.5D Clipmap，Terrain3D 存在
+浮动原点/无限世界硬阻塞，不引入主工程）；第五步执行 **PoC-04**（自研 2.5D Clipmap +
+R32F VTF 顶点位移，验证 H2；排期与实施见 [ADR-14](docs/adr/ADR-14-poc04-clipmap-vtf-scheduling.md)）。
+四项 PoC 已完成 **Android 真机验收**（Debug APK，Mobile 渲染器；数据回填见
+[tests/pocs/README.md](tests/pocs/README.md)），阶段 1 验收结论：
+
+- **PoC-01 FAIL**（单次 4 块提交 3.469–3.523 ms 超 1.5 ms 红线、物理帧峰值 15.318 ms 超
+  8.0 ms 红线）→ H1 **证伪** → [ADR-05](docs/adr/ADR-05-footprint-physics-route.md) 终裁并
+  冻结**方案 B**：主地形物理高度场保持静态，脚印凹陷仅由 Clipmap CraterStamp 在渲染层呈现，
+  物理层在活动实体足底按需生成微型凸包代理（`ConvexPolygonShape3D`）；
+- **PoC-02 / PoC-03 PASS** → ADR-01（浮动原点）/ ADR-03（MultiMesh 尾部交换）验证关闭；
+- **PoC-04 PASS（①–⑤ 全过）** → H2 **验证通过**关闭，ADR-06 方案 A（自研 2.5D Clipmap）
+  进入正式地形系统立项（验收更新见 [ADR-06 §7](docs/adr/ADR-06-2.5d-terrain-route.md)）。
+
+**准入阶段 2**。阶段 2 立项必须承接的两项工程输入：
+
+1. **Clipmap 须改为 toroidal 环形增量更新**：PoC-04 真机实测相机跨 64 m 瓦片全量重索引
+   24.825 ms（信息项，从不在红线内），正式地形系统只重算暴露的 L 形区域
+   （ADR-06 §7 / ADR-14 §6）；
+2. **外部非开源美术素材一律走 `.gitignore` 隔离 + 白模回退**：此类素材不入库，仓库内
+   保留白模（whitebox）回退资产，保证仓库自克隆即可双端构建运行。
+
+仍未实现任何正式游戏玩法（对齐 AGENTS.md §4 阶段纪律）；阶段 2 功能代码另行立项排期
+（先更新决策记录，再动代码）。
 
 | 组件 | 版本基线 |
 | :-- | :-- |
@@ -34,14 +54,16 @@ Gigant/
 ├── gigant.gdextension              # 扩展清单：entry_symbol=gigant_library_init, compatibility_minimum=4.7
 ├── export_presets.cfg              # 导出预设：Linux + Android（arm64 / 横屏锁定，ADR-04）
 ├── project.godot                   # 引擎工程配置（Forward+ / Mobile / Jolt / ETC2-ASTC / 横屏）
-├── src/                            # C++ GDExtension 源码（阶段 1 仅冒烟节点）
+├── src/                            # C++ GDExtension 源码（冒烟节点 + 阶段 1 基础设施 + PoC 热路径）
 │   ├── register_types.{h,cpp}      #   模块初始化与入口符号
-│   └── gigant_test_node.{h,cpp}    #   最小测试节点：调用、属性、信号、SceneTree 读取
+│   ├── gigant_test_node.{h,cpp}    #   最小测试节点：调用、属性、信号、SceneTree 读取
+│   ├── gigant_grid/noise/origin/input.{h,cpp}   # 阶段 1 基础设施（ADR-08 ~ ADR-11）
+│   └── gigant_multimesh/clipmap.{h,cpp}         # PoC-03 / PoC-04 热路径模块（ADR-13 / ADR-14）
 ├── scripts/main/main.gd            # 主场景胶水：仅调用 C++ 冒烟节点，无玩法逻辑
 ├── scenes/main/main.tscn           # 主场景：Main(Node3D) + CppProbe(GigantTestNode)
-├── tests/smoke/gigant_smoke_test.gd# headless 冒烟断言（退出码 0/1）
-├── tests/pocs/                     # 阶段 1 PoC-01/02/03（入口 UI / 基准 / 可视模式，见 tests/pocs/README.md）
-├── docs/adr/                       # 决策记录（ADR-07 起；不改动已冻结的评审文档）
+├── tests/smoke/gigant_smoke_test.gd# headless 冒烟断言（退出码 0/1；共 5 项，见 tests/smoke/）
+├── tests/pocs/                     # 阶段 1 PoC-01~04（入口 UI / 基准 / 可视模式 + 真机验收数据，见 tests/pocs/README.md）
+├── docs/adr/                       # 决策记录（ADR-05 终裁 + ADR-06 ~ ADR-14；不改动已冻结的评审文档）
 ├── thirdparty/godot-cpp            # git submodule（固定提交）
 └── bin/                            # 构建产物（gitignore）：libgigant.<platform>.<target>.<arch>.so
 ```

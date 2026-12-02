@@ -4,7 +4,8 @@
 
 - 长期工程规范：[AGENTS.md](AGENTS.md)
 - 架构决策基线：[巨人架构评审.md](巨人架构评审.md)
-- 设计基线：[Godot 4 无限单巨人游戏设计文档（v3.2）](<Godot 4 无限单巨人游戏设计文档（v3.2）.md>)
+- 设计基线：[Godot 4 无限单巨人游戏设计文档（v3.3）](<Godot 4 无限单巨人游戏设计文档（v3.2）.md>)
+- 跨尺度世界表达：[ADR-20](docs/adr/ADR-20-multiscale-world-representation.md)
 - 构建管线决策：[docs/adr/ADR-07-gdextension-build-pipeline.md](docs/adr/ADR-07-gdextension-build-pipeline.md)
 - 许可证：[MIT](LICENSE)
 
@@ -16,7 +17,7 @@
 | :-- | :-- |
 | 源码 | C++ GDExtension（`src/`、`SConstruct`、`gigant.gdextension`）、GDScript 胶水与测试（`scripts/`、`scenes/`、`tests/`） |
 | 配置与纯数据 | `project.godot`、`export_presets.cfg`、双端质量 Profile JSON、地形 shader、Environment 资源、仅含骨骼关键帧的步态库 `data/animations/gba_walk.res`（**不含模型/贴图/音频**） |
-| 文档 | `AGENTS.md`、架构评审、《设计文档 v3.2》、`docs/adr/` 下 ADR-05 ~ ADR-19 共 15 份决策记录 |
+| 文档 | `AGENTS.md`、架构评审、设计文档 v3.3、ADR-05 至 ADR-20 及阶段 4 第一步实施附录 |
 
 | 排除 | 原因 |
 | :-- | :-- |
@@ -73,10 +74,9 @@ R32F VTF 顶点位移，验证 H2；排期与实施见 [ADR-14](docs/adr/ADR-14-
 
 1. **双端质量 Profile**（`data/profiles/gigant_profile_{linux,android}.json` + C++
    `GigantQualityProfile`）：后台线程数上限 / LRU 区块缓存上限 / 四套加载半径 /
-   阴影·雾效·贴花预算参数，含字段完整性与值域校验（Linux Forward+ 体积雾长距阴影、
-   Android Mobile 距离雾 250–400 m 短距阴影、严控同屏 Decal）；
+   阴影、雾效与贴花预算参数，含字段完整性与值域校验。阶段 2 按当时的环境预设配置雾效，v3.3 按 ADR-20 采用双端默认无雾。
 2. **四套加载半径调度骨架**（C++ `GigantStreamScheduler`）：极小物理圈 128–256 m /
-   S0 精细渲染圈 / S1 远景圈 2–8 km / S2 动态漫游圈（`giant_scale` 缩放入口）+ 全局 LRU
+   S0 精细渲染圈 / S1 远景圈（初始 Profile 2–8 km）/ S2 动态漫游圈（`giant_scale` 缩放入口）+ 全局 LRU
    区块缓存；**ISS-06 工程化承载**——`std::thread` 线程池只做纯数据计算（零 SceneTree
    引用），产物经互斥队列由主线程 `_process` 单帧批量挂载/提交（`max_commits_per_frame` 预算）；
 3. **正式 Toroidal 2.5D Clipmap 地形**（C++ `GigantTerrain` + `GigantTerrainHeight`
@@ -90,8 +90,21 @@ R32F VTF 顶点位移，验证 H2；排期与实施见 [ADR-14](docs/adr/ADR-14-
    `HeightMapShape3D`（65×65 @1 m）加载期一次写入、运行时零覆写，卸载即释放、重进走 LRU；
 5. 外部非开源美术目录 `assets/external/` 与临时日志纳入 `.gitignore`（白模回退保留）。
 
-**不包含**阶段 2 第二步的五层城市建筑生成与阶段 3 的角色玩法（对齐 AGENTS.md §4
-阶段纪律）；后续步骤另行立项排期（先更新决策记录，再动代码）。
+**阶段 2 已收尾，阶段 3 已闭环**。五层城市生成、渲染与双视角沙盒分别见
+[ADR-16](docs/adr/ADR-16-stage2-city-five-layers-ids.md)、
+[ADR-17](docs/adr/ADR-17-stage2-assets-multimesh-env.md) 和
+[ADR-19](docs/adr/ADR-19-stage3-sandbox.md)。
+
+**阶段 4 第一步**以 50–3,200 m 档位、内存脏块恢复、四层破坏结算和 ISS-11 声速调度为基线。[ADR-20 实施附录](docs/adr/ADR-20-stage4-world-destruction.md)
+
+**阶段 4 后续**先验证巨人按比例通行、涉水与 Forward+ / Mobile 无雾动态地平线，再按档接入
+城市 LOD、宏观破坏印章与降档恢复，逐步开放 6,400–51,200 m。1.8 m 人类近域始终保留精细模拟和三维建筑。人口层级与 102,400 m+ 为扩展预留。[ADR-20 主决策](docs/adr/ADR-20-multiscale-world-representation.md)
+
+阶段 4 第一步实现合入时使用以下验收入口。
+
+```bash
+godot --headless --path . --fixed-fps 60 --script res://tests/stage4/gigant_world_destruction_test.gd
+```
 
 | 组件 | 版本基线 |
 | :-- | :-- |
@@ -121,7 +134,7 @@ Gigant/
 ├── scenes/main/main.tscn           # 主场景：Main(Node3D) + CppProbe(GigantTestNode)
 ├── tests/smoke/                    # headless 冒烟断言（退出码 0/1；共 9 项：5 项阶段 1 + profile/terrain/stream 阶段 2 第一步 + city 阶段 2 第二步）
 ├── tests/pocs/                     # 阶段 1 PoC-01~04（入口 UI / 基准 / 可视模式 + 真机验收数据，见 tests/pocs/README.md）
-├── docs/adr/                       # 决策记录（ADR-05 终裁 + ADR-06 ~ ADR-16；不改动已冻结的评审文档）
+├── docs/adr/                       # 决策记录（ADR-05 至 ADR-20，含阶段 4 第一步实施附录）
 ├── thirdparty/godot-cpp            # git submodule（固定提交）
 └── bin/                            # 构建产物（gitignore）：libgigant.<platform>.<target>.<arch>.so
 ```

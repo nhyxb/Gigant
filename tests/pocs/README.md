@@ -2,8 +2,11 @@
 
 阶段 1 排期执行的 **PoC-01 / PoC-02 / PoC-03**（决策记录见
 [ADR-12](../docs/adr/ADR-12-poc010203-scheduling.md) 与
-[ADR-13](../docs/adr/ADR-13-poc03-multimesh-pool.md)；**不执行 PoC-04**）。
-全部代码只在 `tests/pocs/`（PoC-03 核心热路径模块在 `src/gigant_multimesh.{h,cpp}`），
+[ADR-13](../docs/adr/ADR-13-poc03-multimesh-pool.md)）与 **PoC-04**（2.5D Clipmap + VTF，
+验证 H2；决策记录见 [ADR-14](../docs/adr/ADR-14-poc04-clipmap-vtf-scheduling.md)，
+范围与红线承接 [ADR-06](../docs/adr/ADR-06-2.5d-terrain-route.md) §5）。
+全部代码只在 `tests/pocs/`（PoC-03 核心热路径模块在 `src/gigant_multimesh.{h,cpp}`，
+PoC-04 核心热路径模块在 `src/gigant_clipmap.{h,cpp}`），
 不触碰正式主场景与 `project.godot` 基线，不实现任何正式玩法。
 
 | PoC | 验证目标 | 红线（Android 真机为准） |
@@ -11,6 +14,7 @@
 | PoC-01 | 跨 4 区块高度场同步形变（H1 / 裁定 ADR-05 的数据准备） | 提交 < 1.5 ms；物理帧 < 8.0 ms；50 刚体无穿模爆飞 |
 | PoC-02 | 浮动原点 1000 m 瞬时平移（ADR-01） | Δv ≤ 0.01 m/s；节点偏移误差 ≤ 1e-3 m；reset 与信号链路正确 |
 | PoC-03 | MultiMesh 密集数组尾部交换（ADR-03） | 单批 60 移除 < 0.2 ms；零全量重传；映射 100% 正确 |
+| PoC-04 | 自研 2.5D Clipmap + R32F 高度图 VTF 顶点位移（H2，ADR-06 方案 A） | ① 稳定 60 FPS；② 无 mediump 阶梯伪影；③ 地形绘制 < 3.5 ms；④ 单次 CraterStamp < 1.5 ms；⑤ 512 m 平移采样按位一致、画面无跳变 |
 
 ## 目录
 
@@ -28,10 +32,15 @@ tests/pocs/
 │   ├── poc02_world.gd              # 浮动原点平移 + 断言 + 基准
 │   ├── poc02_visual.gd / .tscn     # 可视模式（刚体 + 骨骼链 + 对照组按钮）
 │   └── poc02_bench.gd
-└── poc03/
-    ├── poc03_world.gd              # 1200 实例填充 / 批量移除 / 映射断言 + 基准
-    ├── poc03_visual.gd / .tscn     # 可视模式（MultiMesh 阵列 + HUD）
-    └── poc03_bench.gd
+├── poc03/
+│   ├── poc03_world.gd              # 1200 实例填充 / 批量移除 / 映射断言 + 基准
+│   ├── poc03_visual.gd / .tscn     # 可视模式（MultiMesh 阵列 + HUD）
+│   └── poc03_bench.gd
+└── poc04/
+    ├── poc04_world.gd              # 世界搭建 + 踩踏/平移/步进断言 + 四阶段基准
+    ├── poc04_visual.gd / .tscn     # 可视模式（相机/灯光/HUD + 真机验收操作台）
+    ├── poc04_clipmap.gdshader      # VTF 顶点位移着色器（Mobile 基线，mediump 显式规避）
+    └── poc04_bench.gd              # headless 基准入口（SceneTree 脚本）
 ```
 
 ## Linux headless 基准（实测数据）
@@ -42,6 +51,7 @@ tests/pocs/
 godot --headless --path . --script res://tests/pocs/poc01/poc01_bench.gd
 godot --headless --path . --script res://tests/pocs/poc02/poc02_bench.gd
 godot --headless --path . --script res://tests/pocs/poc03/poc03_bench.gd
+godot --headless --path . --script res://tests/pocs/poc04/poc04_bench.gd
 ```
 
 环境：Godot 4.7.2.stable（官方 openSUSE 构建包）、Jolt Physics、headless（dummy 渲染后端）、
@@ -104,9 +114,44 @@ godot --headless --path . --script res://tests/pocs/poc03/poc03_bench.gd
 - 口径说明：headless（dummy RenderingServer）下 `get_instance_transform` 不回读，
   映射一致性断言基于 C++ 侧自持权威数据（ADR-13 §2）；真实 GPU 路径以真机可视模式确认为准。
 
+### PoC-04（1 预热 + 20 次踩踏；10 组 ±513 m 平移往返 = 20 次平移；8 步相机步进）
+
+场景：5 级嵌套 clipmap（每级 128 格、间距 1/2/4/8/16 m、共享区块对齐中心 C = snap(cam, 64)；
+L0 全方形 + L1~L4 环形 + 双缘裙边），顶点 70,913 / 三角 138,240 / draw calls 5 /
+R32F 高度纹理 5 × 129×129（合计 ~333 KB VRAM）。核心在 C++ `GigantClipmapTerrain`
+（`src/gigant_clipmap.{h,cpp}`），着色器 `poc04_clipmap.gdshader`（VTF 顶点位移，
+Mobile 基线，mediump 显式规避设计见 ADR-14 §3.3）。
+
+两次完整运行（同机先后执行，数据同时列出以示波动）：
+
+| 指标 | Run A | Run B | 红线（Android） |
+| :-- | :-- | :-- | :-- |
+| 单次 CraterStamp 提交（C++ steady_clock：数据修改 + 5 级纹理更新，中位 / 最大） | 0.057 / 0.120 ms | 0.085 / 0.152 ms | **< 1.5 ms** |
+| CraterStamp 局部写（AABB 外纹素按位不动断言 × 20 次） | 20/20 OK | 20/20 OK | 100% |
+| 陨坑中心深度剖面（raised-cosine 满深，20 次） | 20/20 OK | 20/20 OK | 100% |
+| 512 m+ 平移一致性（采样/纹素/uniform 按位一致 + 节点位移精确 + 零重索引，20 次） | 20/20 OK | 20/20 OK | 100% 按位一致 |
+| origin_shifted 信号次数 / 管理器 shift_count | 20/20 | 20/20 | 一致 |
+| 平移联动耗时（C++ 5 节点重定位，中位 / 最大） | 0.001 / 0.005 ms | 0.001 / 0.001 ms | —（无线） |
+| 走动重居中（相机跨瓦片移动，与平移正交，中位 / 最大） | 14.911 / 18.525 ms | 14.823 / 18.605 ms | —（信息项） |
+| 相机步进重索引（5 级瓦片全量重算 + 纹理更新，中位 / 最大） | 15.047 / 15.428 ms | 15.126 / 15.828 ms | —（信息项） |
+
+- **Linux 参考判定：PASS**（④ 计时两轮中位/最大均远低于 1.5 ms；⑤ 按位断言 20/20；
+  网格结构校验 + GigantLatticeNoise 交叉核对 80 点全对）；退出码 0；无 ERROR / WARNING。
+- **headless 不可测项**（以 Android 真机为唯一验收源）：① 帧率、② mediump 阶梯伪影目检、
+  ③ 地形绘制耗时（GPU 侧；headless 为 dummy RenderingServer）。
+- 口径说明：
+  - "提交耗时" = 陨坑入列 → 各级受影响纹素 AABB 重算（局部写）→ 5 级 `ImageTexture.update`
+    的墙钟全程（对齐 PoC-01 物理口径的渲染层对称项；Godot 4.7 无局部区域上传 API，
+    每级全量上传 66 KB R32F 即 PoC 口径，ADR-14 §3.4）；
+  - "重索引耗时" = 相机跨 64 m 网格时 5 级瓦片全量重算（~83K 纹素 × 2 倍频噪声 + 陨坑列表），
+    随陨坑数增长（21 个陨坑时 ~15 ms）——正式阶段以 toroidal 增量更新优化，
+    PoC 不做（ADR-14 §6）；该项**不在任何红线内**，仅作正式设计参考数据；
+  - 平移一致性断言用 `==` 精确比较（平移量取整数 513 m → origin_global 恒整数，
+    fp32 无舍入，等值即按位一致，ADR-14 §3.5）。
+
 ## Android 真机运行（验收数据源）
 
-**APK 位置**：`builds/android/gigant-poc-debug.apk`（约 28.8 MB；`builds/` 已在 .gitignore，
+**APK 位置**：`builds/android/gigant-poc-debug.apk`（约 28.9 MB，含 PoC-01~04；`builds/` 已在 .gitignore，
 不入库）。**注意：本机导出模板只有 `android_debug.apk`，没有 `android_release.apk`，
 只能导出 debug APK——本包不是 release 构建，不代表 release 性能特征。**
 
@@ -120,7 +165,7 @@ adb logcat -c && adb logcat | grep -E "godot|poc0|poc-menu"
 adb logcat -c && adb logcat *:E | grep -i godot
 ```
 
-真机逐项操作（APK 入口即 PoC 菜单，触屏点击或键盘 1/2/3）：
+真机逐项操作（APK 入口即 PoC 菜单，触屏点击或键盘 1/2/3/4）：
 
 1. **PoC-01**：进入后点「踩踏（跨 4 区块形变）」。每次点击执行一次跨 4 区块的
    `map_data` 同步提交，屏幕显示单次提交耗时 / 物理帧 / 刚体异常与 PASS/FAIL；
@@ -130,7 +175,17 @@ adb logcat -c && adb logcat *:E | grep -i godot
    此对比即 `reset_physics_interpolation()` 作用的肉眼证据。
 3. **PoC-03**：点「移除 60（单帧尾部交换）」——方块阵列应瞬时减少 60 个且无整阵列
    闪烁/重建；屏幕显示单批耗时与 RS 写入计数（transform 增量 ≤ 60、buffer_uploads 恒 0）。
-4. 每项的量化结果同时上屏与输出 logcat；把 logcat 中的数值回填到下表即可完成验收记录。
+4. **PoC-04**：进入后地形应立即出现（5 级 clipmap：近处细、远处粗的环形嵌套 + 远缘裙边）。
+   - 点「踩踏 CraterStamp」多次：区块共享角附近出现 7.2 × 2.9 m 椭圆陨坑（跨区块边界），
+     屏幕显示单次提交耗时（红线 ④ < 1.5 ms）与触及纹素数；
+   - 点「平移 513 m」：**画面应纹丝不动**（相机与地形层级节点同向同量平移；红线 ⑤ 目检），
+     屏幕显示按位一致断言 OK / 联动耗时 / 零重索引；再点一次平移回去；
+   - 连续点「相机步进 +100 m」：地表连续滑动（触发跨瓦片重索引，显示重索引耗时）——
+     **红线 ② 目检**：不得出现 ~1 m / 0.5 m / 0.125 m 量级的跳变台阶、高度量化平台、
+     或 LOD 接缝处顶点周期性错位闪烁；静止时（10 s）亦不得有任何顶点位置抖动；
+   - 点「隐藏地形」再点「显示地形」：对照 HUD 的 TIME_PROCESS min/max（30 帧窗口）
+     差值即地形绘制成本（红线 ③ < 3.5 ms）；HUD 顶部 FPS 应稳定 60（红线 ①）。
+5. 每项的量化结果同时上屏与输出 logcat；把 logcat 中的数值回填到下表即可完成验收记录。
 
 ### PoC-01 Android 真机数据回填表（ADR-05 裁定依据）
 
@@ -149,11 +204,30 @@ adb logcat -c && adb logcat *:E | grep -i godot
 真机数据回填后，按 ADR-12 §4 的裁定条件执行 ADR-05，并把裁定结果记录进新的决策文档
 （修订 AGENTS.md 或新增 ADR），不在本 README 内裁定。
 
+### PoC-04 Android 真机数据回填表（H2 / ADR-06 方案 A 验收，裁定 ADR-14 §4 口径）
+
+> PoC-04 结果的两个出口（ADR-06 §6 / ADR-14 §6）：②/③ FAIL ⇒ 回退方向是 shader 内降级
+> （降低 VTF 采样频率 / 放粗 L0 / 近场 CPU 位移混合），**不是**回退 Terrain3D；
+> 全部 PASS ⇒ H2 关闭，方案 A 进入正式地形系统立项。
+
+| 指标（Android 真机，Mobile 渲染器） | 实测值（回填） | 红线 | 判定（回填） |
+| :-- | :-- | :-- | :-- |
+| ① 稳定帧率（HUD 秒刷新，≥ 30 s 观察） | ____________ | 60 FPS | ____________ |
+| ② mediump 阶梯伪影目检（静止 10 s + 连续步进；方法见上文第 4 条） | ____________ | 无台阶/抖动/闪烁 | ____________ |
+| ③ 地形绘制耗时（隐藏/显示对照 TIME_PROCESS 差，30 帧窗口） | ____________ | < 3.5 ms | ____________ |
+| ④ 单次 CraterStamp 提交（≥ 20 次采样的中位 / 最大） | ____________ | < 1.5 ms | ____________ |
+| ⑤ 平移一致性（画面无跳变目检 + 屏显按位断言 OK） | ____________ | 按位一致 / 无跳变 | ____________ |
+| 真机型号 / SoC / Android 版本 | ____________ | — | — |
+
 ## Mobile 基线兼容确认
 
-- 静态约束（已满足）：入口与 PoC 场景无自定义 Shader、无 Forward+ 专属特性
+- 静态约束（已满足）：入口与 PoC-01~03 场景无自定义 Shader、无 Forward+ 专属特性
   （无体积雾/计算着色器/贴花），材质仅 `StandardMaterial3D`，环境仅背景色 +
-  `DirectionalLight3D` + 环境光，UI 仅默认主题 Control。
+  `DirectionalLight3D` + 环境光，UI 仅默认主题 Control。**PoC-04 是预期内的例外**：
+  其自定义 VTF 着色器是验证对象本身（H2），经 ADR-14 §2 排期裁定引入——只用 Vulkan core
+  能力（顶点纹理采样 + 片元 dFdx/dFdy），无 Forward+ 专属特性、无 discard 循环、
+  地形不投影不收影（`shadows_disabled` + `SHADOW_CASTING_SETTING_OFF`），
+  并按 AGENTS.md §2 铁律以 Android Mobile 真机为最终验证。
 - Linux 侧引擎级验证（Xvfb + lavapipe 软件 Vulkan，`--rendering-method mobile` 启动入口冒烟）：
   **本轮在 AI 代理沙盒中执行被工具策略拒绝（禁止启动带显示的引擎进程），未能执行**。
   有显示环境的本机可补跑：
@@ -162,7 +236,7 @@ adb logcat -c && adb logcat *:E | grep -i godot
   DISPLAY=:77 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
       godot --path . --rendering-method mobile --quit-after 90 res://tests/pocs/poc_menu.tscn
   ```
-  （llvmpipe 软渲染较慢，跑通无渲染 ERROR 即可。）
+  （llvmpipe 软渲染较慢，跑通无渲染 ERROR 即可。PoC-04 建议再进可视模式看一眼地形与陨坑。）
 - 最终确认：Android 真机（Mobile 渲染器）安装上述 APK 逐项运行，以真机结果为准。
 
 ## Android APK 导出方式（ADR-12 §6）

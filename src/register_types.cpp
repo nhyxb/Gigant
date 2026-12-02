@@ -4,6 +4,7 @@
 #include <godot_cpp/core/defs.hpp>
 #include <godot_cpp/godot.hpp>
 
+#include "gigant_clipmap.h"
 #include "gigant_grid.h"
 #include "gigant_input.h"
 #include "gigant_multimesh.h"
@@ -28,6 +29,9 @@ void initialize_gigant_module(ModuleInitializationLevel p_level) {
 	GDREGISTER_CLASS(GigantInputNode);
 	// 阶段 1 PoC-03 核心模块（ADR-13）：MultiMesh 尾部交换与双向映射，仅 PoC 使用。
 	GDREGISTER_CLASS(GigantMultiMeshPool);
+	// 阶段 1 PoC-04 核心模块（ADR-14 §2）：2.5D Clipmap 地形（网格/高度瓦片/CraterStamp/重索引），
+	// 仅 PoC 使用，不构成正式地形系统 API。
+	GDREGISTER_CLASS(GigantClipmapTerrain);
 }
 
 void uninitialize_gigant_module(ModuleInitializationLevel p_level) {

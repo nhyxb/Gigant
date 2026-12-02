@@ -14,6 +14,9 @@
 第三步已按正式排期执行 **PoC-01 / PoC-02 / PoC-03**（决策与红线见
 [ADR-12](docs/adr/ADR-12-poc010203-scheduling.md)，Linux 实测数据与真机运行方式见
 [tests/pocs/README.md](tests/pocs/README.md)；ADR-05 待 Android 真机数据回填后裁定）。
+第四步已完成 **ADR-06 技术刺探**（Terrain3D 兼容性评估，结论与 PoC-04 最小验证范围见
+[ADR-06](docs/adr/ADR-06-2.5d-terrain-route.md)：推荐自研 2.5D Clipmap，Terrain3D 存在
+浮动原点/无限世界硬阻塞，不引入主工程）。
 **未实现任何游戏玩法，未执行 PoC-04**（对齐 AGENTS.md §4 阶段纪律）。
 
 | 组件 | 版本基线 |

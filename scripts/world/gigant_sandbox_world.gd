@@ -1,5 +1,8 @@
 extends Node3D
-## Stage 2 systems assembled around the active actor and camera.
+## Streams the baseline world and presents the authoritative impact results.
+
+signal ruins_requested(slots: Array)
+signal impacts_resolved(impacts: Array)
 
 const Catalog = preload("res://scripts/world/gigant_building_catalog.gd")
 const EnvironmentPreset = preload("res://scripts/world/gigant_environment.gd")
@@ -18,6 +21,7 @@ const TERRAIN_SHADER := preload("res://assets/shaders/gigant_terrain_clipmap.gds
 
 var height := GigantTerrainHeight.new()
 var city := GigantCityGenerator.new()
+var authority := GigantWorldCore.new()
 var profile := GigantQualityProfile.new()
 var mobile := false
 var spawn: Dictionary
@@ -32,11 +36,13 @@ func setup(force_whitebox: bool) -> bool:
 		push_error("Gigant quality profile: %s" % profile.get_last_errors())
 		return false
 	height.world_seed = WORLD_SEED
-	city.setup(WORLD_SEED, height)
+	if not city.setup(WORLD_SEED, height) or not authority.setup(city, height, WORLD_SEED):
+		return false
 	EnvironmentPreset.apply_preset(environment, sun, profile, mobile)
 	terrain.setup(WORLD_SEED, TERRAIN_SHADER, height, 6 if mobile else 8, 0, 0, Vector3.ZERO)
-	terrain.enable_surface_control(true)
+	terrain.set_world_core(authority)
 	city_renderer.set_height_authority(height)
+	city_renderer.set_world_core(authority)
 	if mobile:
 		# Keep room for the 63k-triangle local avatar alongside the city.
 		city_renderer.configure_lod_distances(35.0, 76.0, 220.0, false)
@@ -47,6 +53,7 @@ func setup(force_whitebox: bool) -> bool:
 	if not stream.setup(profile, height):
 		return false
 	stream.set_city_generator(city)
+	stream.set_world_core(authority)
 	stream.set_giant_scale(0.0)
 	stream.set_max_commits_per_frame(24)
 	stream.set_max_city_commits_per_frame(256)
@@ -57,11 +64,24 @@ func setup(force_whitebox: bool) -> bool:
 	return true
 
 
-func ground_at(point: Vector3) -> float:
+func ground_at(point: Vector3, with_footprints := false) -> float:
 	var coord := origin.global_from_local(point)
 	var offset: Vector3 = coord["offset"]
-	return height.sample_world_base(float(coord["chunk_x"]) * CHUNK_M + offset.x,
-			float(coord["chunk_z"]) * CHUNK_M + offset.z) - origin.get_origin_offset().y
+	var wx := float(coord["chunk_x"]) * CHUNK_M + offset.x
+	var wz := float(coord["chunk_z"]) * CHUNK_M + offset.z
+	var delta := authority.height_delta(wx, wz) if with_footprints else 0.0
+	return height.sample_world_base(wx, wz) + delta - origin.get_origin_offset().y
+
+
+func present_impacts(impacts: Array) -> void:
+	if impacts.is_empty():
+		return
+	if terrain.apply_crater_changes(impacts) > 0:
+		_surface_dirty = true
+	var ruins := city_renderer.apply_destruction(impacts)
+	if not ruins.is_empty():
+		ruins_requested.emit(ruins)
+	impacts_resolved.emit(impacts)
 
 
 func local_point(coord: Dictionary) -> Vector3:

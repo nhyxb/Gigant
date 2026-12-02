@@ -40,7 +40,7 @@ user://custom_models/giant.vrm                  # 或用户目录，优先级更
 克隆时必须带上 `godot-cpp` submodule：
 
 ```bash
-git clone --recurse-submodules <repo-url>
+git clone --recurse-submodules https://github.com/nhyxb/Gigant.git
 ```
 
 ## 许可证

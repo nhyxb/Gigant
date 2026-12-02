@@ -481,13 +481,35 @@ double GigantCityGenerator::_surface_weight(const std::vector<CityAnchor> &p_cit
 // ---- 区块负载生成（ADR-16 §2/§9）----
 
 Dictionary GigantCityGenerator::generate_chunk(int64_t p_chunk_x, int64_t p_chunk_z) const {
+	return _generate_chunk(p_chunk_x, p_chunk_z, nullptr);
+}
+
+std::vector<GigantCityGenerator::Building> GigantCityGenerator::BuildingQuery::buildings_at(gigant::ChunkCoord p_chunk) {
+	constexpr int64_t region_chunks = L1_CELL_M / CHUNK_M;
+	const gigant::ChunkCoord region{floor_div_i64(p_chunk.x, region_chunks), floor_div_i64(p_chunk.z, region_chunks)};
+	auto [entry, inserted] = anchors_by_region.try_emplace(region);
+	if (inserted) {
+		city._gather_cities(p_chunk.x, p_chunk.z, entry->second);
+	}
+	std::vector<Building> buildings;
+	city._generate_chunk(p_chunk.x, p_chunk.z, &buildings, &entry->second);
+	return buildings;
+}
+
+Dictionary GigantCityGenerator::_generate_chunk(int64_t p_chunk_x, int64_t p_chunk_z,
+		std::vector<Building> *p_buildings_only, const std::vector<CityAnchor> *p_region) const {
 	Dictionary out;
 	ERR_FAIL_COND_V_MSG(!initialized, out, "GigantCityGenerator.generate_chunk: not initialized");
 
-	std::vector<CityAnchor> cities;
-	_gather_cities(p_chunk_x, p_chunk_z, cities);
+	std::vector<CityAnchor> local_anchors;
+	if (!p_region) {
+		_gather_cities(p_chunk_x, p_chunk_z, local_anchors);
+	}
+	const auto &cities = p_region ? *p_region : local_anchors;
 	std::vector<Corridor> corridors;
-	_gather_corridors(cities, p_chunk_x, p_chunk_z, corridors);
+	if (!p_buildings_only) {
+		_gather_corridors(cities, p_chunk_x, p_chunk_z, corridors);
+	}
 
 	const double ox = (double)(p_chunk_x * CHUNK_M);
 	const double oz = (double)(p_chunk_z * CHUNK_M);
@@ -622,6 +644,12 @@ Dictionary GigantCityGenerator::generate_chunk(int64_t p_chunk_x, int64_t p_chun
 				// 归属判定：建筑中心所在 64 m 区块 == 查询区块才输出（每栋恰属一区块）。
 				if (lwxc >= ox && lwxc < ox + (double)CHUNK_M
 						&& lwzc >= oz && lwzc < oz + (double)CHUNK_M) {
+					if (p_buildings_only) {
+						p_buildings_only->push_back({uint64_t(building_id), lwxc, lwzc,
+								sw, sd, height_m, block_base_h,
+								durability, category, floors});
+						continue;
+					}
 					Dictionary b;
 					b["id"] = building_id;
 					b["category"] = category;
@@ -648,7 +676,7 @@ Dictionary GigantCityGenerator::generate_chunk(int64_t p_chunk_x, int64_t p_chun
 		}
 
 		// 街区级合并 Proxy（S1 远景圈负载）：归街区中心所在区块输出。
-		if (bcx >= ox && bcx < ox + (double)CHUNK_M && bcz >= oz && bcz < oz + (double)CHUNK_M) {
+		if (!p_buildings_only && bcx >= ox && bcx < ox + (double)CHUNK_M && bcz >= oz && bcz < oz + (double)CHUNK_M) {
 			Dictionary proxy;
 			proxy["block_x"] = bx;
 			proxy["block_z"] = bz;
@@ -663,6 +691,10 @@ Dictionary GigantCityGenerator::generate_chunk(int64_t p_chunk_x, int64_t p_chun
 			proxy["lot_grid_n"] = lot_n;
 			proxies.append(proxy);
 		}
+	}
+
+	if (p_buildings_only) {
+		return {};
 	}
 
 	// ---- L2：走廊描述 + 跨河桥梁锚点（64 m 步进，深槽 ≤ −2.0 m）----

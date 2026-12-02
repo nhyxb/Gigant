@@ -20,6 +20,7 @@
 #include <godot_cpp/variant/vector4.hpp>
 
 #include "gigant_terrain_height.h"
+#include "gigant_world_core.h"
 
 #include <cstdint>
 #include <unordered_map>
@@ -82,6 +83,9 @@ public:
 
 	/// 清空陨坑并全量重算（重置基准）。返回 { elapsed_usec, levels }。
 	Dictionary reset_heights();
+
+	void set_world_core(const Ref<GigantWorldCore> &p_core);
+	int64_t apply_crater_changes(const Array &p_impacts);
 
 	// ---- 地表控制与 u_layer3_control 路网/城市/浅滩写入（ADR-16 §9 / ADR-17 §4）----
 	/// 开启或关闭地表控制渲染（同步更新全部层级 u_layer3_control；开启时全量刷新当前窗口遮罩）。
@@ -196,6 +200,9 @@ private:
 	void _build_level(int64_t p_level, const Ref<Shader> &p_shader);
 	void _full_regen_level(int64_t p_level); ///< 全量重算 + 发布
 	void _publish_tile(int64_t p_level); ///< tile → Image → ImageTexture.update
+	Ref<GigantWorldCore> world_core;
+	int64_t crater_texels = 0;
+	float _sample_height(int64_t p_wx, int64_t p_wz) const;
 	void _publish_surface_tile(int64_t p_level); ///< surface_tile → Image → ImageTexture.update
 	void _eval_surface_cell(int64_t p_level, int64_t p_wx_cell, int64_t p_wz_cell, uint8_t *r_rgba) const;
 	void _full_regen_surface_level(int64_t p_level);

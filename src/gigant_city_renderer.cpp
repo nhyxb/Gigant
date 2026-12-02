@@ -12,6 +12,7 @@
 #include <godot_cpp/variant/packed_string_array.hpp>
 
 #include <algorithm>
+#include <unordered_set>
 #include <chrono>
 #include <cmath>
 
@@ -19,6 +20,10 @@ using namespace godot;
 
 namespace {
 constexpr int64_t CHUNK_M = gigant::grid::CHUNK_SIZE;
+int64_t block_coord(int64_t chunk) {
+	return (chunk - (chunk % 2 + 2) % 2) / 2;
+}
+
 constexpr double LOD_HYSTERESIS_M = 12.0;
 constexpr double LOD_EVAL_MOVE_M = 16.0;
 
@@ -392,6 +397,67 @@ int64_t GigantCityRenderer::_hash_pair(int64_t p_salt, int64_t p_a, int64_t p_b)
 	return (int64_t)h;
 }
 
+void GigantCityRenderer::set_world_core(const Ref<GigantWorldCore> &p_core) {
+	if (world_core.is_null()) {
+		world_core = p_core;
+	}
+}
+
+Array GigantCityRenderer::apply_destruction(const Array &p_impacts) {
+	Array slots;
+	if (world_core.is_null()) {
+		return slots;
+	}
+	std::unordered_set<ChunkKey, ChunkKeyHash> changed_blocks;
+	for (int64_t i = 0; i < p_impacts.size(); ++i) {
+		const Dictionary event = p_impacts[i];
+		const int64_t id = event["id"];
+		if (id <= last_impact_id) {
+			continue;
+		}
+		last_impact_id = id;
+		const Array ruins = event["ruins"];
+		for (int64_t j = 0; j < ruins.size(); ++j) {
+			const Dictionary slot = ruins[j];
+			const int64_t cx = slot["chunk_x"];
+			const int64_t cz = slot["chunk_z"];
+			const int64_t id = slot["building_id"];
+			if (!world_core->is_destroyed(cx, cz, id)) {
+				continue;
+			}
+			_remove_building(id);
+			changed_blocks.insert({block_coord(cx), block_coord(cz)});
+			slots.append(slot);
+		}
+	}
+	for (const auto &key : changed_blocks) {
+		_refresh_s1_proxy_damage(key);
+		_refresh_s1_proxy_visibility(key);
+	}
+	return slots;
+}
+
+void GigantCityRenderer::_refresh_s1_proxy_damage(const ChunkKey &p_block_key) {
+	auto it = s1_proxies_by_block.find(p_block_key);
+	if (world_core.is_null() || it == s1_proxies_by_block.end()) {
+		return;
+	}
+	auto &record = it->second;
+	const auto [remaining, tallest] = world_core->block_survivors(p_block_key.x, p_block_key.z);
+	if (remaining < 0 || remaining == record.remaining) {
+		return;
+	}
+	if (record.visible_in_pool) {
+		pools[s1_proxy_pool_id].pool->remove_instance(record.proxy_id);
+		record.visible_in_pool = false;
+		_sync_pool_visibility(s1_proxy_pool_id);
+	}
+	record.remaining = remaining;
+	const double span = 104.0 * std::sqrt(double(remaining) / double(record.original_count));
+	record.transform.basis = _basis_from_orient_and_scale(0,
+			Vector3(span, std::min(record.original_height, std::max(8.0, tallest * 0.62)), span));
+}
+
 void GigantCityRenderer::_refresh_s1_proxy_visibility(const ChunkKey &p_block_key) {
 	if (s1_proxy_pool_id < 0) {
 		return;
@@ -402,14 +468,14 @@ void GigantCityRenderer::_refresh_s1_proxy_visibility(const ChunkKey &p_block_ke
 	}
 	S1ProxyRecord &pr = pit->second;
 	const auto sit = s0_block_refcount.find(p_block_key);
-	const bool s0_covers_block = (sit != s0_block_refcount.end() && sit->second > 0);
+	const bool hidden = pr.remaining == 0 || (sit != s0_block_refcount.end() && sit->second > 0);
 	PoolEntry &s1_pe = pools[(size_t)s1_proxy_pool_id];
 
-	if (s0_covers_block && pr.visible_in_pool) {
+	if (hidden && pr.visible_in_pool) {
 		s1_pe.pool->remove_instance(pr.proxy_id);
 		pr.visible_in_pool = false;
 		_sync_pool_visibility(s1_proxy_pool_id);
-	} else if (!s0_covers_block && !pr.visible_in_pool) {
+	} else if (!hidden && !pr.visible_in_pool) {
 		if (s1_pe.pool->get_active_count() < s1_pe.pool->get_capacity()) {
 			if (s1_pe.pool->add_instance_colored(pr.proxy_id, pr.transform, pr.color)) {
 				pr.visible_in_pool = true;
@@ -550,7 +616,8 @@ void GigantCityRenderer::on_s0_chunk_loaded(int64_t p_chunk_x, int64_t p_chunk_z
 	for (int64_t i = 0; i < buildings.size(); i++) {
 		const Dictionary b = buildings[i];
 		const int64_t bid = (int64_t)b["id"];
-		if (building_map.find(bid) != building_map.end()) {
+		if (building_map.find(bid) != building_map.end() ||
+				(world_core.is_valid() && world_core->is_destroyed(p_chunk_x, p_chunk_z, bid))) {
 			continue;
 		}
 		const int64_t category = (int64_t)b["category"];
@@ -768,9 +835,12 @@ void GigantCityRenderer::on_s1_chunk_loaded(int64_t p_chunk_x, int64_t p_chunk_z
 			rec.transform = Transform3D(
 					_basis_from_orient_and_scale(0, Vector3(104.0f, (float)h_max, 104.0f)),
 					Vector3((float)(wx - ogx), (float)base_h, (float)(wz - ogz)));
+			rec.original_height = h_max;
+			rec.original_count = rec.remaining = bcnt;
 			rec.visible_in_pool = false;
 
 			s1_proxies_by_block[bkey] = rec;
+			_refresh_s1_proxy_damage(bkey);
 			owned_blocks.push_back(bkey);
 			_refresh_s1_proxy_visibility(bkey);
 		}
@@ -929,6 +999,10 @@ Dictionary GigantCityRenderer::lookup_building(int64_t p_building_id) const {
 }
 
 bool GigantCityRenderer::remove_building(int64_t p_building_id) {
+	return world_core.is_null() && _remove_building(p_building_id);
+}
+
+bool GigantCityRenderer::_remove_building(int64_t p_building_id) {
 	auto it = building_map.find(p_building_id);
 	if (it == building_map.end()) {
 		return false;
@@ -1084,6 +1158,8 @@ void GigantCityRenderer::_bind_methods() {
 			&GigantCityRenderer::on_origin_shifted);
 	ClassDB::bind_method(D_METHOD("lookup_building", "building_id"),
 			&GigantCityRenderer::lookup_building);
+	ClassDB::bind_method(D_METHOD("set_world_core", "core"), &GigantCityRenderer::set_world_core);
+	ClassDB::bind_method(D_METHOD("apply_destruction", "impacts"), &GigantCityRenderer::apply_destruction);
 	ClassDB::bind_method(D_METHOD("remove_building", "building_id"),
 			&GigantCityRenderer::remove_building);
 	ClassDB::bind_method(D_METHOD("verify_all_mappings"),

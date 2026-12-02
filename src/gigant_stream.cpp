@@ -332,6 +332,7 @@ void GigantStreamScheduler::_deactivate_chunk(const ChunkKey &p_key) {
 	// 烘焙线程证据随负载保留，供缓存重挂后的 ISS-06 断言链）。
 	_cache_put(p_key, chunk);
 	if (chunk.body != nullptr) {
+		_remove_footprint_exception(chunk.body->get_rid());
 		// 节点释放统一走主线程批量提交（ISS-06）。
 		pending_unloads.push_back(chunk.body);
 	}
@@ -383,7 +384,7 @@ void GigantStreamScheduler::_activate_chunk(const JobResult &p_result) {
 		const double ogz = (double)origin_chunk_z * CHUNK_M + origin_off_z;
 		body->set_position(Vector3(
 				(float)((double)(p_result.key.x * CHUNK_M + CHUNK_M / 2) - ogx),
-				0.0f,
+				-origin_off_y,
 				(float)((double)(p_result.key.z * CHUNK_M + CHUNK_M / 2) - ogz)));
 		ring_root->add_child(body);
 		chunk.body = body;
@@ -599,6 +600,11 @@ Dictionary GigantStreamScheduler::on_origin_shifted(const Vector3 &p_offset) {
 	origin_chunk_z = floor_div_i64((int64_t)std::floor(ogz), CHUNK_M);
 	origin_off_x = ogx - (double)(origin_chunk_x * CHUNK_M);
 	origin_off_z = ogz - (double)(origin_chunk_z * CHUNK_M);
+	origin_off_y -= p_offset.y;
+	if (footprint_proxy) {
+		footprint_proxy->set_position(footprint_proxy->get_position() + p_offset);
+		footprint_proxy->reset_physics_interpolation();
+	}
 	// 已挂载物理区块节点同步平移（主线程；受管节点与 ADR-10 语义一致）。
 	int64_t shifted = 0;
 	for (size_t ring = 0; ring < (size_t)RING_COUNT; ring++) {
@@ -714,6 +720,9 @@ Dictionary GigantStreamScheduler::get_stats() const {
 	out["last_commit_usec"] = last_commit_usec;
 	out["physics_map_writes"] = physics_map_writes;
 	out["physics_map_overwrites"] = physics_map_overwrites;
+	out["footprint_proxy_builds"] = proxy_builds;
+	out["footprint_proxy_shapes"] = proxy_shapes;
+	out["footprint_tile_exceptions"] = int64_t(proxy_exceptions.size());
 	{
 		std::unique_lock<std::mutex> rlock(result_mutex);
 		out["ready_backlog"] = (int64_t)ready_results.size() + (int64_t)mount_backlog.size();
@@ -761,6 +770,8 @@ bool GigantStreamScheduler::is_chunk_in_ring(int64_t p_ring, int64_t p_cx, int64
 }
 
 void GigantStreamScheduler::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("set_world_core", "core"), &GigantStreamScheduler::set_world_core);
+	ClassDB::bind_method(D_METHOD("update_footprint_proxy", "human"), &GigantStreamScheduler::update_footprint_proxy);
 	ClassDB::bind_method(D_METHOD("setup", "profile", "height"), &GigantStreamScheduler::setup);
 	ClassDB::bind_method(D_METHOD("set_city_generator", "generator"),
 			&GigantStreamScheduler::set_city_generator);

@@ -73,6 +73,8 @@ public:
 	float sample_world(double p_wx, double p_wz) const;
 	/// 世界坐标采样（不含陨坑 = 物理层静态基座；ADR-05 方案 B：物理高度场为纯净宏观地貌）。
 	float sample_world_base(double p_wx, double p_wz) const;
+	// The same land and ridge before the fordable river/bank profile is applied.
+	float sample_world_before_river(double p_wx, double p_wz) const;
 	/// 快速采样 river 层下切深度（<= 0，m；与 sample_layers_global["river"] 精确同源）。
 	float sample_world_river(double p_wx, double p_wz) const;
 
@@ -119,7 +121,8 @@ private:
 
 	/// 各层贡献（不含陨坑）。
 	void _eval_base_layers(double p_wx, double p_wz,
-			double &r_base, double &r_hills, double &r_river, double &r_ridge) const;
+			double &r_base, double &r_hills, double &r_river, double &r_ridge,
+			bool p_shape_river = true) const;
 	double _crater_delta(const Crater &p_c, double p_wx, double p_wz) const;
 };
 

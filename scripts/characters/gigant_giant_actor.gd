@@ -9,6 +9,8 @@ const GbaWalk = preload("res://scripts/characters/gigant_gba_walk.gd")
 const BODY_FORWARD := Vector3.BACK
 const SOLE_FRAME := Basis(Vector3.LEFT, Vector3.UP, Vector3.FORWARD)
 const CONTACT_LAYER := 2
+const GAIT_START_BLEND_RATE := 5.0  # Fully blended before the first swing at 50 m.
+const GAIT_STOP_BLEND_RATE := 3.5
 const CORNERS := [
 	Vector2(-0.30, -0.5), Vector2(0.30, -0.5), Vector2(0.50, -0.29), Vector2(0.50, 0.34),
 	Vector2(0.37, 0.50), Vector2(-0.37, 0.50), Vector2(-0.50, 0.34), Vector2(-0.50, -0.29),
@@ -24,6 +26,8 @@ var _proxy_mesh: MeshInstance3D
 var _walk: GbaWalk
 var _distant_walk: GbaWalk
 var _height: GigantTerrainHeight
+var _authority: GigantWorldCore
+var _tier: int = 0
 var _origin: GigantFloatingOrigin
 var _solved: Array = []
 var _body: AnimatableBody3D
@@ -45,8 +49,9 @@ var _solved_height := 0.0
 var _solved_root := Vector3.ZERO
 
 
-func setup(world_height: GigantTerrainHeight, origin: GigantFloatingOrigin, paths: Array[String]) -> void:
+func setup(world_height: GigantTerrainHeight, origin: GigantFloatingOrigin, paths: Array[String], authority: GigantWorldCore) -> void:
 	_height = world_height
+	_authority = authority
 	_origin = origin
 	rig = Loader.load_character(paths)
 	rig.root.name = "DetailedGiant"
@@ -118,8 +123,7 @@ func get_ik_bindings() -> int:
 func commit_collision(profile: Dictionary, revision: int) -> void:
 	var height_m := float(profile["height_m"])
 	var foot_size := Vector2(profile["foot_width_m"], profile["foot_length_m"])
-	var pelvis_width := absf(rig.rest_point(rig.bones["leftUpperLeg"]).x - rig.rest_point(rig.bones["rightUpperLeg"]).x)
-	var sit_size := Vector2(clampf(pelvis_width * 1.55, 0.13, 0.24), 0.145) * height_m
+	var sit_size := Vector2(profile["seat_width_m"], profile["seat_length_m"])
 	var replacements: Array[ConvexPolygonShape3D] = [
 		_make_contact_shape(foot_size), _make_contact_shape(foot_size), _make_contact_shape(sit_size),
 	]
@@ -154,24 +158,30 @@ func present(state: Dictionary, delta: float) -> void:
 	_proxy_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY if rig.root.visible else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	sitting_amount = _sit_amount(state)
 	var height_m := float(state["visual_scale"]) * 50.0
-	_time += delta
-	_gait_weight = move_toward(_gait_weight, float(state["moving"]), delta * 3.5)
-	if state["moving"]:
-		_gait = fposmod(_gait + delta * float(state["visual_speed_mps"]) / (2.0 * float(state["visual_stride_m"])), 1.0)
+	var holding: bool = state["gait_holding"]
+	if holding:
+		_gait_weight = 1.0
+	else:
+		_time += delta
+		var moving: bool = state["moving"]
+		var blend_rate := GAIT_START_BLEND_RATE if moving else GAIT_STOP_BLEND_RATE
+		_gait_weight = move_toward(_gait_weight, float(moving), delta * blend_rate)
+	_gait = state["gait_phase"]
+	_tier = state["tier"]
 	if mode == GigantGiantSimulation.S0:
 		rig.root.scale = Vector3.ONE * height_m
-		_walk.sample(_gait, height_m)
+		_walk.sample(_gait)
 		var authored := _pose(rig, state, _walk)
 		_aim_feet(state, height_m, authored)
-		rig.skeleton.advance(delta)
+		rig.skeleton.advance(0.0 if holding else delta)
 		_update_contacts()
 	else:
 		_clear_contacts()
 	if _distant.root.visible:
 		_distant.root.scale = Vector3.ONE * height_m
 		_distant_time += delta
-		if _distant_time >= 0.08:
-			_distant_walk.sample(_gait, height_m)
+		if holding or _distant_time >= 0.08:
+			_distant_walk.sample(_gait)
 			_pose(_distant, state, _distant_walk)
 			_distant_time = 0.0
 
@@ -196,9 +206,12 @@ func _pose(target: Loader.Rig, state: Dictionary, walk: GbaWalk) -> bool:
 		animation = "walk"
 	if target.clips.has(animation):
 		var clip: StringName = target.clips[animation]
-		if target.player.assigned_animation != clip or not target.player.is_playing():
+		var holding_walk: bool = animation == "walk" and state["gait_holding"]
+		if target.player.assigned_animation != clip or (not target.player.is_playing() and not holding_walk):
 			sk.reset_bone_poses()
 			target.player.play(clip)
+		if holding_walk:
+			target.player.pause()
 		var length := target.player.get_animation(clip).length
 		var fraction := float(state["action_progress"])
 		if animation == "walk":
@@ -341,7 +354,7 @@ func _update_contacts() -> void:
 func _set_contact(index: int, frame: Transform3D, size: Vector2) -> void:
 	_shapes[index].global_transform = frame
 	_shapes[index].disabled = false
-	_contacts[index] = {"frame": frame, "size": size}
+	_contacts[index] = {"frame": frame}
 	if not _stance[index]:
 		_stance[index] = true
 		if index == 2:
@@ -364,22 +377,8 @@ func _clear_contacts() -> void:
 
 
 func touches_human(feet: Vector3, radius: float) -> bool:
-	for contact: Dictionary in _contacts:
-		if contact.is_empty():
-			continue
-		var frame: Transform3D = contact["frame"]
-		var local := frame.affine_inverse() * feet
-		if absf(local.y) > 0.30:
-			continue
-		var size: Vector2 = contact["size"]
-		var point := Vector2(local.x, local.z)
-		var polygon := PackedVector2Array()
-		for corner: Vector2 in CORNERS:
-			polygon.append(corner * size)
-		if Geometry2D.is_point_in_polygon(point, polygon):
+	for index in _contacts.size():
+		var contact := _contacts[index]
+		if not contact.is_empty() and _authority.contact_hits_human(index, _tier, contact["frame"], feet, radius):
 			return true
-		for index in polygon.size():
-			var closest := Geometry2D.get_closest_point_to_segment(point, polygon[index], polygon[(index + 1) % polygon.size()])
-			if point.distance_squared_to(closest) <= radius * radius:
-				return true
 	return false

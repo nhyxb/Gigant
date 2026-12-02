@@ -45,7 +45,7 @@ func _ready() -> void:
 	options.add_theme_constant_override("separation", 12)
 	content.add_child(options)
 	_add_choice(options, "人类  ·  1.8 m", "步行逃生｜第一 / 第三人称", 1)
-	_add_choice(options, "巨人  ·  50–200 m+", "漫步城市｜坐下与逐档变大", 2)
+	_add_choice(options, "巨人  ·  50 m 起", "漫步城市｜坐下与逐档变大", 2)
 	content.add_child(_label("身份在本局锁定", 16, Color("b4c7c7")))
 	if not touch_controls:
 		_role_buttons[0].grab_focus()
@@ -197,15 +197,14 @@ func update_human(third_person: bool) -> void:
 
 
 func update_giant(state: Dictionary) -> void:
-	var tiers := ["50 m", "100 m", "200 m+"]
 	var tier := int(state["tier"])
 	var changing := bool(state["attack_locked"])
 	var walking: bool = state["action"] == GigantGiantSimulation.WALKING
-	_readout.text = "巨人  ·  %s" % tiers[tier]
+	_readout.text = "巨人  ·  %d m" % int(state["height_m"])
 	if changing:
-		_readout.text += "  →  %s" % tiers[int(state["target_tier"])]
+		_readout.text += "  →  %d m" % int(state["target_height_m"])
 	_touch_buttons[&"down"].disabled = changing or tier == 0
-	_touch_buttons[&"up"].disabled = changing or tier == 2
+	_touch_buttons[&"up"].disabled = changing or not bool(state["can_increase_tier"])
 	_touch_buttons[&"sit"].disabled = changing or state["action"] == GigantGiantSimulation.RISING or (
 			state["action"] == GigantGiantSimulation.SITTING and float(state["action_progress"]) < 1.0)
 	_touch_buttons[&"sit"].text = "坐下" if walking else "起身"

@@ -1,5 +1,7 @@
 extends Node3D
 
+signal sound_triggers_ready(triggers: Array)
+
 const World = preload("res://scripts/world/gigant_sandbox_world.gd")
 const Actor = preload("res://scripts/characters/gigant_giant_actor.gd")
 const RoundUI = preload("res://scripts/main/gigant_round_ui.gd")
@@ -76,7 +78,10 @@ func choose_role(next_role: int) -> bool:
 	if not simulation.setup(world.profile, world.height, world.city, World.WORLD_SEED,
 			GigantGiantSimulation.TIER_50_M, where["chunk_x"], where["chunk_z"], where["offset"]):
 		return false
-	giant.setup(world.height, world.origin, model_paths)
+	simulation.attach_world_core(world.authority)
+	giant.setup(world.height, world.origin, model_paths, world.authority)
+	giant.foot_landed.connect(_on_foot_landed)
+	giant.seated.connect(_on_seated)
 	if _metrics_enabled:
 		print("[gigant-sandbox] role=%d model=%s format=%s city=%s" % [
 				next_role, giant.rig.source, giant.rig.format_version, world.catalog_report.get("mode")])
@@ -176,8 +181,13 @@ func _physics_process(delta: float) -> void:
 	var move := input.get_move_vector()
 	var relative := Basis(Vector3.UP, _yaw) * Vector3(move.x, 0.0, -move.y)
 	var event: Dictionary
+	var audio: Array = []
 	if _role == Role.HUMAN:
+		world.stream.update_footprint_proxy(human)
 		_move_human(relative, delta)
+		var ear := world.origin.global_from_local(human.global_position + Vector3.UP * (HUMAN_HEIGHT - 0.13))
+		world.authority.set_listener(ear["chunk_x"], ear["chunk_z"], ear["offset"])
+		audio = world.authority.advance_sound(delta)
 		var player := world.origin.global_from_local(human.global_position)
 		event = simulation.step(delta, player["chunk_x"], player["chunk_z"], player["offset"])
 	else:
@@ -186,11 +196,17 @@ func _physics_process(delta: float) -> void:
 		giant.commit_collision(event["collision_profile"], event["revision"])
 	var state := simulation.get_state()
 	giant.present(state, delta)
+	var impacts := world.authority.drain_impacts()
+	world.present_impacts(impacts)
 	world.stream.sync_giant(simulation)
 	if _role == Role.HUMAN:
 		_rebirth_immunity = maxf(0.0, _rebirth_immunity - delta)
 		if _rebirth_immunity == 0.0 and giant.touches_human(human.global_position, HUMAN_RADIUS):
 			_respawn()
+		else:
+			audio.append_array(world.authority.advance_sound(0.0))
+			if not audio.is_empty():
+				sound_triggers_ready.emit(audio)
 		hud.update_human(third_person)
 	else:
 		hud.update_giant(state)
@@ -238,6 +254,20 @@ func _apply_action(action: StringName) -> void:
 				simulation.request_sit_toggle()
 
 
+func _on_foot_landed(foot: int, contact: Transform3D, _length_m: float, _width_m: float) -> void:
+	_report_contact(foot, contact)
+
+
+func _on_seated(contact: Transform3D, _length_m: float, _width_m: float) -> void:
+	_report_contact(2, contact)
+
+
+func _report_contact(kind: int, contact: Transform3D) -> void:
+	var coord := world.origin.global_from_local(contact.origin)
+	simulation.report_contact(kind, coord["chunk_x"], coord["chunk_z"], coord["offset"],
+			atan2(contact.basis.z.x, contact.basis.z.z))
+
+
 func _move_human(direction: Vector3, delta: float) -> void:
 	if direction.length_squared() > 0.001:
 		human.rotation.y = atan2(direction.x, direction.z)
@@ -249,13 +279,14 @@ func _move_human(direction: Vector3, delta: float) -> void:
 		return
 	# Static tiles are streamed. A short hold at the authoritative surface covers
 	# the first mount and the spawn frame after a far-away death.
-	var ground := world.ground_at(human.global_position)
+	var ground := world.ground_at(human.global_position, true)
 	if human.global_position.y < ground - 0.32:
 		human.global_position.y = ground + 0.07
 		human.velocity.y = 0.0
 
 
 func _respawn() -> void:
+	world.authority.reset_listener()
 	deaths += 1
 	_rebirth_immunity = 0.75
 	human.global_position = world.local_point(world.spawn) + Vector3.UP * 0.07

@@ -203,7 +203,7 @@ double GigantTerrainHeight::_eval_city_weight(double p_wx, double p_wz) const {
 }
 
 void GigantTerrainHeight::_eval_base_layers(double p_wx, double p_wz,
-		double &r_base, double &r_hills, double &r_river, double &r_ridge) const {
+		double &r_base, double &r_hills, double &r_river, double &r_ridge, bool p_shape_river) const {
 	_ensure_noise();
 
 	// ---- 1) base：低频缓起伏（64 m × 0.60 m + 128 m × 2.20 m）----
@@ -262,6 +262,11 @@ void GigantTerrainHeight::_eval_base_layers(double p_wx, double p_wz,
 		r_hills = r_hills + (0.88 * city_w) * (terrace_h - r_hills);
 	}
 
+	if (!p_shape_river) {
+		r_river = 0.0;
+		return;
+	}
+
 	// ---- 6) 河床统一平缓水位与两岸堤岸平滑过渡（相对 ridge 叠加，杜绝远域山脊深切峡谷）----
 	const double local_land = r_base + r_hills;
 	const double water_bed_local = -3.0;
@@ -298,6 +303,12 @@ float GigantTerrainHeight::sample_world_base(double p_wx, double p_wz) const {
 	double ridge = 0.0;
 	_eval_base_layers(p_wx, p_wz, base, hills, river, ridge);
 	return (float)(base + hills + river + ridge);
+}
+
+float GigantTerrainHeight::sample_world_before_river(double p_wx, double p_wz) const {
+	double base, hills, river, ridge;
+	_eval_base_layers(p_wx, p_wz, base, hills, river, ridge, false);
+	return float(base + hills + ridge);
 }
 
 float GigantTerrainHeight::sample_world_river(double p_wx, double p_wz) const {

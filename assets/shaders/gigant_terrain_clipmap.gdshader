@@ -16,7 +16,7 @@ shader_type spatial;
 render_mode cull_back, diffuse_lambert, specular_disabled;
 
 uniform sampler2D u_height : filter_nearest, repeat_disable; // R32F 129x129 toroidal 存储
-uniform sampler2D u_surface_mask : filter_nearest, repeat_disable; // RGBA8 129x129 (R:路网 G:城市硬化 B:河谷浅滩 A:保留)
+uniform sampler2D u_surface_mask : filter_nearest, repeat_disable; // RGBA8 129x129 (R:路网 G:城市硬化 B:河谷浅滩 A:脚印变化幅度)
 uniform vec2 u_inv_s;   // 1 / s_L（2 的幂，每级常量）
 uniform vec2 u_inv_129; // 1 / 129（每级常量）
 uniform vec2 u_wrap;    // 窗口起点 mod 129 ∈ [0,128]（每级常量；toroidal 寻址）
@@ -28,7 +28,7 @@ uniform vec3 u_layer3_albedo; // 道路沥青主色
 uniform vec3 u_urban_albedo; // 城市水泥硬化基底
 uniform vec3 u_river_sand_albedo; // 浅滩砂砾岸线
 uniform vec3 u_river_water_albedo; // 浅滩河水
-uniform vec4 u_layer3_control; // x: 路网强度 y: CraterStamp(阶段4预留) z: 城市硬化强度 w: 河谷浅滩强度
+uniform vec4 u_layer3_control; // x: 路网强度 y: CraterStamp z: 城市硬化强度 w: 河谷浅滩强度
 
 varying float v_height;
 varying vec3 v_world;
@@ -81,6 +81,7 @@ void fragment() {
 	vec3 road_col = mix(u_urban_albedo * 0.65, u_layer3_albedo, asphalt_w);
 	albedo = mix(albedo, road_col, curb_w);
 
-	ALBEDO = albedo;
+	float crater = v_surface.a * u_layer3_control.y;
+	ALBEDO = mix(albedo, u_urban_albedo * vec3(1.05, 0.83, 0.66), crater);
 	ROUGHNESS = mix(0.94, 0.32, water_w * (1.0 - curb_w));
 }

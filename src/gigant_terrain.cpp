@@ -208,7 +208,8 @@ void GigantTerrain::_eval_surface_cell(int64_t p_level, int64_t p_wx_cell, int64
 	r_rgba[0] = to_u8(road_w);
 	r_rgba[1] = to_u8(urban_w);
 	r_rgba[2] = to_u8(river_w);
-	r_rgba[3] = 255;
+	r_rgba[3] = world_core.is_valid() ? to_u8(std::abs(
+			world_core->deltas().height_cm(p_wx_cell * s, p_wz_cell * s)) * 0.01f) : 255;
 }
 
 void GigantTerrain::_full_regen_surface_level(int64_t p_level) {
@@ -263,11 +264,10 @@ void GigantTerrain::_full_regen_level(int64_t p_level) {
 	std::vector<float> &data = tile[(size_t)p_level];
 	for (int64_t cz = 0; cz < TEX_N; cz++) {
 		const int64_t wz = start_z + cz;
-		const double world_z = (double)(wz * s);
 		for (int64_t cx = 0; cx < TEX_N; cx++) {
 			const int64_t wx = start_x + cx;
 			data[(size_t)(slot_index(wz) * TEX_N + slot_index(wx))] =
-					height->sample_world((double)(wx * s), world_z);
+					_sample_height(wx * s, wz * s);
 		}
 	}
 	_publish_tile(p_level);
@@ -583,7 +583,7 @@ Dictionary GigantTerrain::set_camera_global(int64_t p_chunk_x, int64_t p_chunk_z
 			const int64_t sx = slot_index(p_wx);
 			const int64_t sz = slot_index(p_wz);
 			data[(size_t)(sz * TEX_N + sx)] =
-					height->sample_world((double)(p_wx * s), (double)(p_wz * s));
+					_sample_height(p_wx * s, p_wz * s);
 			if (do_surface) {
 				_eval_surface_cell(l, p_wx, p_wz, &sdata[(size_t)((sz * TEX_N + sx) * 4)]);
 			}
@@ -671,6 +671,82 @@ Dictionary GigantTerrain::on_origin_shifted(const Vector3 &p_offset) {
 	return out;
 }
 
+float GigantTerrain::_sample_height(int64_t p_wx, int64_t p_wz) const {
+	if (world_core.is_valid()) {
+		return height->sample_world_base(double(p_wx), double(p_wz)) +
+				world_core->deltas().height_cm(p_wx, p_wz) * 0.01f;
+	}
+	return height->sample_world(double(p_wx), double(p_wz));
+}
+
+void GigantTerrain::set_world_core(const Ref<GigantWorldCore> &p_core) {
+	if (!initialized || world_core.is_valid() || p_core.is_null()) {
+		return;
+	}
+	world_core = p_core;
+	enable_surface_control(true);
+	for (int64_t l = 0; l < level_count; ++l) {
+		AABB bounds = nodes[l]->get_custom_aabb();
+		// The tallest tier can imprint a seat 153.6 m deep plus the LOD skirt.
+		bounds.position.y -= 160.0f + float(_skirt_depth(l));
+		bounds.size.y += 175.0f + float(_skirt_depth(l));
+		nodes[l]->set_custom_aabb(bounds);
+		_full_regen_level(l);
+		_full_regen_surface_level(l);
+	}
+}
+
+int64_t GigantTerrain::apply_crater_changes(const Array &p_impacts) {
+	if (!initialized || world_core.is_null()) {
+		return 0;
+	}
+	struct PatchBounds { Vector2i min, max; };
+	std::unordered_map<gigant::ChunkCoord, PatchBounds, gigant::ChunkHash> changed;
+	for (int64_t i = 0; i < p_impacts.size(); ++i) {
+		const Dictionary event = p_impacts[i];
+		const Array chunks = event["terrain_chunks"];
+		for (int64_t j = 0; j < chunks.size(); ++j) {
+			const Dictionary coord = chunks[j];
+			const gigant::ChunkCoord key{int64_t(coord["chunk_x"]), int64_t(coord["chunk_z"])};
+			const PatchBounds bounds{Vector2i(coord["min"]), Vector2i(coord["max"])};
+			auto [it, inserted] = changed.emplace(key, bounds);
+			if (!inserted) {
+				it->second.min = it->second.min.min(bounds.min);
+				it->second.max = it->second.max.max(bounds.max);
+			}
+		}
+	}
+	int64_t touched = 0;
+	for (int64_t l = 0; l < level_count; ++l) {
+		const int64_t s = _spacing(l);
+		const int64_t start_x = _start_cell_x(l);
+		const int64_t start_z = _start_cell_z(l);
+		const int64_t before = touched;
+		for (const auto &[key, bounds] : changed) {
+			const int64_t wx = key.x * CHUNK_M;
+			const int64_t wz = key.z * CHUNK_M;
+			const int64_t lo_x = std::max(start_x, -_floor_div(-(wx + bounds.min.x), s));
+			const int64_t hi_x = std::min(start_x + TEX_N - 1, _floor_div(wx + bounds.max.x, s));
+			const int64_t lo_z = std::max(start_z, -_floor_div(-(wz + bounds.min.y), s));
+			const int64_t hi_z = std::min(start_z + TEX_N - 1, _floor_div(wz + bounds.max.y, s));
+			for (int64_t z = lo_z; z <= hi_z; ++z) {
+				for (int64_t x = lo_x; x <= hi_x; ++x) {
+					const size_t slot = size_t(slot_index(z) * TEX_N + slot_index(x));
+					tile[l][slot] = _sample_height(x * s, z * s);
+					_eval_surface_cell(l, x, z, &surface_tile[l][slot * 4]);
+					++touched;
+				}
+			}
+		}
+		if (touched != before) {
+			_publish_tile(l);
+			surface_dirty[l] = true;
+		}
+	}
+	crater_texels += touched;
+	return touched;
+}
+
 Dictionary GigantTerrain::stamp_crater(int64_t p_chunk_x, int64_t p_chunk_z, const Vector2 &p_offset,
 		double p_semi_a, double p_semi_b, double p_rotation_deg, double p_depth) {
 	Dictionary out;
@@ -679,6 +755,10 @@ Dictionary GigantTerrain::stamp_crater(int64_t p_chunk_x, int64_t p_chunk_z, con
 	out["levels_updated"] = 0;
 	if (!initialized) {
 		out["error"] = "not initialized";
+		return out;
+	}
+	if (world_core.is_valid()) {
+		out["error"] = "runtime crater changes come from WorldCore";
 		return out;
 	}
 	ERR_FAIL_COND_V_MSG(p_semi_a <= 0.0 || p_semi_b <= 0.0, out,
@@ -719,7 +799,7 @@ Dictionary GigantTerrain::stamp_crater(int64_t p_chunk_x, int64_t p_chunk_z, con
 		for (int64_t wz = lo_z; wz <= hi_z; wz++) {
 			for (int64_t wx = lo_x; wx <= hi_x; wx++) {
 				data[(size_t)(slot_index(wz) * TEX_N + slot_index(wx))] =
-						height->sample_world((double)(wx * s), (double)(wz * s));
+						_sample_height(wx * s, wz * s);
 				touched++;
 			}
 		}
@@ -747,6 +827,10 @@ Dictionary GigantTerrain::reset_heights() {
 		return out;
 	}
 	const auto t0 = std::chrono::steady_clock::now();
+	if (world_core.is_valid()) {
+		out["error"] = "runtime crater changes come from WorldCore";
+		return out;
+	}
 	height->clear_craters();
 	for (int64_t l = 0; l < level_count; l++) {
 		_full_regen_level(l);
@@ -817,7 +901,7 @@ Dictionary GigantTerrain::verify_consistency(int64_t p_samples_per_level) const 
 			const int64_t wx = start_x + (k * 37) % TEX_N;
 			const int64_t wz = start_z + (k * 53) % TEX_N;
 			const float got = data[(size_t)(slot_index(wz) * TEX_N + slot_index(wx))];
-			const float expect = height->sample_world((double)(wx * s), (double)(wz * s));
+			const float expect = _sample_height(wx * s, wz * s);
 			checked++;
 			if (got != expect) { // 按位一致合同（同一求值路径，必须精确相等）
 				mismatched++;
@@ -863,7 +947,7 @@ Dictionary GigantTerrain::full_reindex_benchmark() const {
 			for (int64_t cx = 0; cx < TEX_N; cx++) {
 				const int64_t wx = start_x + cx;
 				scratch[(size_t)(slot_index(wz) * TEX_N + slot_index(wx))] =
-						height->sample_world((double)(wx * s), (double)(wz * s));
+						_sample_height(wx * s, wz * s);
 				texels++;
 			}
 		}
@@ -885,6 +969,7 @@ Dictionary GigantTerrain::get_stats() const {
 	out["scrolls"] = scrolls;
 	out["full_regens"] = full_regens;
 	out["origin_shifts"] = origin_shifts;
+	out["crater_texels"] = crater_texels;
 	out["craters"] = height.is_valid() ? height->get_crater_count() : 0;
 	out["total_scroll_usec"] = total_scroll_usec;
 	out["total_full_regen_usec"] = total_full_regen_usec;
@@ -911,7 +996,7 @@ void GigantTerrain::enable_surface_control(bool p_enabled) {
 	}
 	const bool changed = (surface_control_enabled != p_enabled);
 	surface_control_enabled = p_enabled;
-	const Vector4 ctrl = p_enabled ? Vector4(1.0f, 0.0f, 1.0f, 1.0f) : Vector4(0.0f, 0.0f, 0.0f, 0.0f);
+	const Vector4 ctrl = p_enabled ? Vector4(1.0f, world_core.is_valid() ? 1.0f : 0.0f, 1.0f, 1.0f) : Vector4(0.0f, 0.0f, 0.0f, 0.0f);
 	for (int64_t l = 0; l < level_count; l++) {
 		if (materials[(size_t)l].is_valid()) {
 			materials[(size_t)l]->set_shader_parameter("u_layer3_control", ctrl);
@@ -1008,6 +1093,8 @@ void GigantTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_camera_global", "chunk_x", "chunk_z", "offset"),
 			&GigantTerrain::set_camera_global);
 	ClassDB::bind_method(D_METHOD("on_origin_shifted", "offset"), &GigantTerrain::on_origin_shifted);
+	ClassDB::bind_method(D_METHOD("set_world_core", "core"), &GigantTerrain::set_world_core);
+	ClassDB::bind_method(D_METHOD("apply_crater_changes", "impacts"), &GigantTerrain::apply_crater_changes);
 	ClassDB::bind_method(D_METHOD("stamp_crater", "chunk_x", "chunk_z", "offset", "semi_a", "semi_b", "rotation_deg", "depth"),
 			&GigantTerrain::stamp_crater);
 	ClassDB::bind_method(D_METHOD("reset_heights"), &GigantTerrain::reset_heights);

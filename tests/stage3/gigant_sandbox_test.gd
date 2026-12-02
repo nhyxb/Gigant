@@ -1,8 +1,10 @@
 extends SceneTree
 ## Run with --headless --fixed-fps 60. --require-vrm fails if the local VRM is absent.
 
+const Actor = preload("res://scripts/characters/gigant_giant_actor.gd")
 const Main = preload("res://scripts/main/main.gd")
 const Scene = preload("res://scenes/main/main.tscn")
+const GbaWalk = preload("res://scripts/characters/gigant_gba_walk.gd")
 const Loader = preload("res://scripts/characters/gigant_character_loader.gd")
 var failures := 0
 
@@ -14,6 +16,7 @@ func _initialize() -> void:
 func _run() -> void:
 	root.size = Vector2i(1280, 720)
 	_test_compatibility()
+	_test_scaled_gait()
 	var vrm := "res://assets/external/characters/giant.vrm"
 	var has_vrm := FileAccess.file_exists(vrm)
 	if not has_vrm:
@@ -170,8 +173,141 @@ func _run() -> void:
 	_expect(is_zero_approx(giant_round.giant.sitting_amount) and seat.disabled, "rise clears seat contour")
 	giant_round.queue_free()
 	await process_frame
+	var swing_paths: Array[String] = []
+	if has_vrm:
+		swing_paths.append(vrm)
+	await _test_live_apex(swing_paths)
 	print("[stage3-sandbox] failures=", failures, " real_vrm=", has_vrm)
 	quit(0 if failures == 0 else 1)
+
+
+func _test_live_apex(paths: Array[String]) -> void:
+	const SEED := 20261204
+	var height := GigantTerrainHeight.new()
+	height.world_seed = SEED
+	var city := GigantCityGenerator.new()
+	var profile := GigantQualityProfile.new()
+	_expect(city.setup(SEED, height) and profile.load_from_file("res://data/profiles/gigant_profile_linux.json"),
+		"live gait fixture setup")
+	var origin := GigantFloatingOrigin.new()
+	root.add_child(origin)
+	var actor := Actor.new()
+	root.add_child(actor)
+	actor.setup(height, origin, paths, GigantWorldCore.new())
+	origin.register_node(actor)
+	var gait := GbaWalk.new(actor.rig)
+	var peak_y: Array[float] = [0.0, 0.0]
+	for index in range(1024):
+		gait.sample(float(index) / 1024.0)
+		for foot in 2:
+			peak_y[foot] = maxf(peak_y[foot], gait.sole(foot, Vector3.ZERO, 1.0, 0.16).y)
+	for tier in [0, 3, 5, 6]:
+		var sim := GigantGiantSimulation.new()
+		_expect(sim.setup(profile, height, city, SEED, tier, 0, 0, Vector3.ZERO), "live gait simulation setup")
+		await _check_apex_pose(actor, origin, sim, tier, GigantGiantSimulation.S0, peak_y)
+	var far := GigantGiantSimulation.new()
+	_expect(far.setup(profile, height, city, SEED, 5, 0, 0, Vector3.ZERO), "distant gait simulation setup")
+	await _check_apex_pose(actor, origin, far, 5, GigantGiantSimulation.S1, peak_y)
+	actor.queue_free()
+	origin.queue_free()
+	await process_frame
+
+
+func _check_apex_pose(actor: Actor, origin: GigantFloatingOrigin, sim: GigantGiantSimulation,
+		tier: int, mode: int, peak_y: Array[float]) -> void:
+	const DT := 1.0 / 60.0
+	var size := GigantGiantSimulation.get_profile(tier)
+	var body_m: float = size.height_m
+	actor.commit_collision(size, tier + 1)
+	actor._gait_weight = 0.0
+	var rig := actor.rig if mode == GigantGiantSimulation.S0 else actor._distant
+	var walk := actor._walk if mode == GigantGiantSimulation.S0 else actor._distant_walk
+	var snapshots: Array = [[], []]
+	var sole_anchors: Array = [[], []]
+	var anchors: Array = [{}, {}]
+	var hold_frames := [0, 0]
+	var valid := true
+	for frame in ceili((2.0 + 2.0 * float(size.apex_hold_s) + 0.05) / DT):
+		sim.step_controlled(DT, Vector2.DOWN)
+		var state := sim.get_state()
+		state["simulation"] = mode
+		actor.present(state, DT)
+		await process_frame
+		if not state["gait_holding"]:
+			continue
+		var foot := 1 if float(state["gait_phase"]) < 0.5 else 0
+		var sample := walk.sole(foot, Vector3.ZERO, 1.0, 0.16)
+		valid = valid and absf(sample.y - peak_y[foot]) < 0.00002 and not walk.planted(foot)
+		var current: Array[Transform3D] = []
+		for bone in rig.skeleton.get_bone_count():
+			current.append(rig.skeleton.get_bone_global_pose(bone))
+		var world_root := origin.global_from_local(actor.global_position)
+		if snapshots[foot].is_empty():
+			snapshots[foot] = current
+			anchors[foot] = world_root
+		else:
+			var old_offset: Vector3 = anchors[foot]["offset"]
+			var new_offset: Vector3 = world_root["offset"]
+			valid = (valid and world_root["chunk_x"] == anchors[foot]["chunk_x"]
+				and world_root["chunk_z"] == anchors[foot]["chunk_z"] and old_offset.is_equal_approx(new_offset))
+			for bone in current.size():
+				valid = valid and current[bone].is_equal_approx(snapshots[foot][bone])
+		hold_frames[foot] += 1
+		if mode == GigantGiantSimulation.S0:
+			var solved: Dictionary = actor._solved[foot]
+			var sole: Vector3 = solved["sole"]
+			var lift := (sole.y - actor._ground_at(sole)) / body_m
+			valid = valid and bool(solved["reachable"]) and absf(lift - peak_y[foot]) < 0.001
+			for side in 2:
+				var at := origin.global_from_local(actor._solved[side]["sole"])
+				var world_sole: Vector3 = GigantWorldGrid.global_to_local(
+					at["chunk_x"], at["chunk_z"], at["offset"], 0, 0, Vector3.ZERO)
+				if hold_frames[foot] == 1:
+					sole_anchors[foot].append(world_sole)
+				else:
+					valid = valid and world_sole.distance_to(sole_anchors[foot][side]) < 0.002
+		if hold_frames[foot] == 4 and foot == 1:
+			origin.update_reference_position(Vector3(700.0, 0.0, 0.0))
+	_expect(valid and absf(hold_frames[0] * DT - size.apex_hold_s) <= DT
+		and absf(hold_frames[1] * DT - size.apex_hold_s) <= DT,
+		"%.0f m S%d freezes every bone and the world root at peak height for both feet" % [body_m, mode])
+	print("[stage3-sandbox] %.0fm S%d peak lift=%.5f whole-body hold frames L/R=%d/%d" %
+		[body_m, mode, peak_y.max(), hold_frames[0], hold_frames[1]])
+
+
+func _test_scaled_gait() -> void:
+	var rig := Loader.make_whitebox()
+	root.add_child(rig.root)
+	var gait := GbaWalk.new(rig)
+	var baseline: Array[Vector3] = []
+	for tier in range(GigantGiantSimulation.MAX_TIER + 1):
+		var profile := GigantGiantSimulation.get_profile(tier)
+		var height_m: float = profile.height_m
+		var stride_m: float = profile.stride_m
+		var error := 0.0
+		var horizontal := 0.0
+		var lift := 0.0
+		var lowest_apex := INF
+		for sample in 48:
+			var phase := float(sample) / 48.0
+			gait.sample(phase)
+			for foot in 2:
+				var normalized := gait.sole(foot, Vector3.ZERO, height_m, stride_m) / height_m
+				if tier == 0:
+					baseline.append(normalized)
+				else:
+					error = maxf(error, normalized.distance_to(baseline[sample * 2 + foot]))
+				horizontal = maxf(horizontal, absf(normalized.z))
+				lift = maxf(lift, normalized.y)
+				var half_phase := phase - (0.5 if foot == 0 else 0.0)
+				if half_phase >= 0.27 and half_phase <= 0.40:
+					lowest_apex = minf(lowest_apex, normalized.y)
+		_expect(lowest_apex >= lift - 0.0001, "the retimed segment stays at peak lift for both feet")
+		_expect(error < 0.00001 and horizontal > 0.05 and lift > 0.1,
+			"%.0f m walk uses the 50 m relative stride and lift (error=%.4f)" % [height_m, error])
+		if tier == 0 or tier == 5:
+			print("[stage3-sandbox] %.0f m gait: fore-aft/height=%.4f lift/height=%.4f" % [height_m, horizontal, lift])
+	rig.root.queue_free()
 
 
 func _test_compatibility() -> void:

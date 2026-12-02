@@ -3,6 +3,7 @@
 
 #include "gigant_city.h"
 #include "gigant_profile.h"
+#include "gigant_world_core.h"
 
 #include <godot_cpp/variant/vector2.hpp>
 
@@ -14,7 +15,11 @@ class GigantGiantSimulation : public RefCounted {
 	GDCLASS(GigantGiantSimulation, RefCounted)
 
 public:
-	enum Tier { TIER_50_M, TIER_100_M, TIER_200_M };
+	// Legacy aliases for scene and test callers. Every tier is a doubling from 50 m.
+	static constexpr int64_t TIER_50_M = 0;
+	static constexpr int64_t TIER_100_M = 1;
+	static constexpr int64_t TIER_200_M = 2;
+	static constexpr int64_t MAX_TIER = 6;
 	enum Simulation { S0, S1, S2 };
 	enum Action { WALKING, SITTING, RISING };
 	enum Route { NO_ROUTE, OPEN_GROUND, SETTLEMENT, CORRIDOR, RETURN_INSIDE };
@@ -38,6 +43,16 @@ public:
 	Dictionary step_controlled(double p_delta, const Vector2 &p_world_move);
 	bool request_sit_toggle();
 
+	struct SizeProfile {
+		double height, foot_length, foot_width, stride, speed, camera_y, fov, s0, s1, roam, shock;
+		double seat_length() const { return height * 0.36; }
+		double seat_width() const { return height * 0.28; }
+	};
+	static bool valid_tier(int64_t p_tier);
+	static SizeProfile profile_for(int64_t p_tier);
+
+	void attach_world_core(const Ref<GigantWorldCore> &p_core);
+	void report_contact(int64_t p_kind, int64_t p_cx, int64_t p_cz, const Vector3 &p_offset, double p_yaw);
 	static Dictionary get_profile(int64_t p_tier);
 	Dictionary get_state() const;
 	bool can_attack() const;
@@ -48,10 +63,26 @@ public:
 	static void _bind_methods();
 
 private:
-	struct SizeProfile {
-		double height, foot_length, foot_width, stride, speed, camera_y, fov, s0, s1, roam;
-	};
-	static const SizeProfile profiles[3];
+	static const SizeProfile profiles[];
+	Ref<GigantWorldCore> world_core;
+	double gait_distance = 0.0;
+	double gait_phase = 0.0;
+	double gait_hold_remaining = 0.0;
+	int next_apex = 0; // right, then left
+	bool gait_holding = false;
+	std::array<double, 2> strike_distance{{-1e9, -1e9}};
+	bool seat_committed = false;
+	int64_t contact_token = 0;
+	Vector2 blocked_heading;
+	Position blocked_at;
+
+	double consume_gait_hold(double p_seconds);
+	bool advance_walk(double p_seconds, const Vector2 &p_facing, double p_speed,
+			bool p_locked, bool p_limit_roaming);
+	static double apex_hold_seconds(const SizeProfile &p_profile);
+	void progress_contacts(double p_delta_m, bool p_locked);
+	void logical_contact(int64_t p_kind);
+	void submit_contact(int64_t p_kind, const Position &p_position, double p_yaw);
 
 	Ref<GigantTerrainHeight> height;
 	Ref<GigantCityGenerator> city;
@@ -89,6 +120,7 @@ private:
 	double random_unit();
 	Simulation classify() const;
 	bool traversable(const Vector2 &p_delta) const;
+	bool macro_grade_allows(double p_wx, double p_wz, const Vector2 &p_direction, double p_reach) const;
 	void choose_waypoint();
 	void simulate(double p_delta, bool p_attack_locked);
 	void simulate_controlled(double p_delta, const Vector2 &p_move);
@@ -98,7 +130,6 @@ private:
 
 } // namespace godot
 
-VARIANT_ENUM_CAST(godot::GigantGiantSimulation::Tier);
 VARIANT_ENUM_CAST(godot::GigantGiantSimulation::Simulation);
 VARIANT_ENUM_CAST(godot::GigantGiantSimulation::Action);
 VARIANT_ENUM_CAST(godot::GigantGiantSimulation::Route);

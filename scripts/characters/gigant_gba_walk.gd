@@ -12,18 +12,14 @@ const CHAINS := [
 ]
 const SIDES := ["left", "right"]
 
-var _clips: Array[Animation] = [
-	Library.get_animation(&"50"), Library.get_animation(&"100"), Library.get_animation(&"200"),
-]
-var _rest_points: Dictionary = _clips[0].get_meta("rest_points")
+var _clip: Animation = Library.get_animation(&"50")
+var _rest_points: Dictionary = _clip.get_meta("rest_points")
+var _reference_half_stride_ratio := float(_clip.get_meta("half_travel")) / 50.0
 var _skeleton: Skeleton3D
 var _rig_to_skeleton: Quaternion
 var _rig_to_skeleton_basis: Basis
 var _hips: int
 var _links: Array[Link] = []
-var _low: Animation
-var _high: Animation
-var _tier_weight := 0.0
 var _phase := 0.0
 var _pose_rotations: Dictionary[int, Quaternion] = {}
 
@@ -67,7 +63,7 @@ func _init(rig: Loader.Rig) -> void:
 				source_slot = slot.replace("Metacarpal", "Proximal")
 			elif slot.ends_with("ThumbProximal"):
 				source_slot = slot.replace("Proximal", "Intermediate")
-		var track := _clips[0].find_track(NodePath("Humanoid:" + source_slot), Animation.TYPE_ROTATION_3D)
+		var track := _clip.find_track(NodePath("Humanoid:" + source_slot), Animation.TYPE_ROTATION_3D)
 		if track < 0:
 			continue
 		var link := Link.new()
@@ -79,18 +75,14 @@ func _init(rig: Loader.Rig) -> void:
 		_links.append(link)
 
 
-func sample(phase: float, height: float) -> void:
-	var slot := 0 if height < 100.0 else 1
-	_low = _clips[slot]
-	_high = _clips[slot + 1]
-	_tier_weight = clampf(inverse_lerp(50.0 * (1 << slot), 100.0 * (1 << slot), height), 0.0, 1.0)
+func sample(phase: float, _height: float = 50.0) -> void:
 	_phase = phase
 
 
 func apply(weight: float) -> void:
 	_pose_rotations.clear()
 	for link in _links:
-		var action := _rotation(link.track)
+		var action := _clip.rotation_track_interpolate(link.track, _phase)
 		var desired := _rig_to_skeleton * action * link.aligned_rest
 		if weight < 1.0:
 			var base := _skeleton.get_bone_global_pose(link.bone).basis.orthonormalized().get_rotation_quaternion()
@@ -110,34 +102,22 @@ func apply(weight: float) -> void:
 func sole(foot: int, neutral: Vector3, height: float, stride: float) -> Vector3:
 	var side: String = SIDES[foot]
 	var position := _position(side + "Sole")
-	var reference_half_stride := lerpf(float(_low.get_meta("half_travel")), float(_high.get_meta("half_travel")), _tier_weight)
 	var source_neutral: Vector3 = _rest_points[side + "Foot"]
 	position.x += neutral.x - source_neutral.x
 	position.y = maxf(position.y, 0.0)
-	position.z *= stride / reference_half_stride
+	position.z *= (stride / height) / _reference_half_stride_ratio
 	return position * height
 
 
 func planted(foot: int) -> bool:
-	var clip := _low if _tier_weight < 0.5 else _high
-	var track := clip.find_track(NodePath("Humanoid:" + SIDES[foot] + "Planted"), Animation.TYPE_VALUE)
-	return bool(clip.value_track_interpolate(track, _phase))
-
-
-func _rotation(track: int) -> Quaternion:
-	var first := _low.rotation_track_interpolate(track, _phase)
-	if _tier_weight == 0.0:
-		return first
-	return first.slerp(_high.rotation_track_interpolate(track, _phase), _tier_weight)
+	var track := _clip.find_track(NodePath("Humanoid:" + SIDES[foot] + "Planted"), Animation.TYPE_VALUE)
+	return bool(_clip.value_track_interpolate(track, _phase))
 
 
 func _position(track_name: String) -> Vector3:
 	var path := NodePath("Humanoid:" + track_name)
-	var track := _low.find_track(path, Animation.TYPE_POSITION_3D)
-	var first := _low.position_track_interpolate(track, _phase)
-	if _tier_weight == 0.0:
-		return first
-	return first.lerp(_high.position_track_interpolate(track, _phase), _tier_weight)
+	var track := _clip.find_track(path, Animation.TYPE_POSITION_3D)
+	return _clip.position_track_interpolate(track, _phase)
 
 
 func _parent_rotation(bone: int) -> Quaternion:

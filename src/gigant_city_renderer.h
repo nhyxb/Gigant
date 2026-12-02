@@ -13,6 +13,7 @@
 
 #include "gigant_multimesh.h"
 #include "gigant_terrain_height.h"
+#include "gigant_world_core.h"
 
 #include <cstdint>
 #include <unordered_map>
@@ -49,6 +50,9 @@ public:
 
 	/// 设置权威高度源（用于贴地高程、S1 块基座与桥梁桥面采样）。
 	void set_height_authority(const Ref<GigantTerrainHeight> &p_height);
+
+	void set_world_core(const Ref<GigantWorldCore> &p_core);
+	Array apply_destruction(const Array &p_impacts);
 
 	/// 配置 LOD 切换阈值与阴影投射策略（带 12 m 滞后环防抖）。
 	void configure_lod_distances(double p_lod0_m, double p_lod1_m, double p_lod2_m,
@@ -163,6 +167,9 @@ private:
 		int64_t block_z = 0;
 		Transform3D transform;
 		Color color;
+		double original_height = 0;
+		int64_t original_count = 0;
+		int64_t remaining = 0;
 		bool visible_in_pool = false;
 	};
 
@@ -182,6 +189,7 @@ private:
 	};
 
 	Ref<GigantTerrainHeight> height;
+	Ref<GigantWorldCore> world_core;
 	double lod0_m = 180.0;
 	double lod1_m = 360.0;
 	double lod2_m = 540.0;
@@ -223,6 +231,7 @@ private:
 	int64_t lod_switches = 0;
 	int64_t origin_shifts = 0;
 	int64_t capacity_overflows = 0;
+	int64_t last_impact_id = 0;
 
 	int64_t _create_pool_entry(const String &p_name, int32_t p_arch_id, int32_t p_lod_tier,
 			const Ref<Mesh> &p_mesh, const Ref<Material> &p_override_mat, int64_t p_capacity,
@@ -234,6 +243,8 @@ private:
 	void _sync_pool_visibility(int64_t p_pool_id);
 	void _add_bridge_refs(int64_t p_chunk_x, int64_t p_chunk_z, const Dictionary &p_city, bool p_is_s0);
 	void _release_bridge_refs(int64_t p_chunk_x, int64_t p_chunk_z, bool p_is_s0);
+	bool _remove_building(int64_t p_building_id);
+	void _refresh_s1_proxy_damage(const ChunkKey &p_block_key);
 	void _refresh_s1_proxy_visibility(const ChunkKey &p_block_key);
 
 	static Basis _basis_from_orient_and_scale(int32_t p_orient_deg, const Vector3 &p_scale);

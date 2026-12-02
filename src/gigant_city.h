@@ -9,6 +9,7 @@
 #include <godot_cpp/variant/vector3.hpp>
 
 #include "gigant_terrain_height.h"
+#include "gigant_world_delta.h"
 
 #include <cstdint>
 #include <vector>
@@ -115,6 +116,14 @@ public:
 	/// surface_control(16×16) / counts。
 	Dictionary generate_chunk(int64_t p_chunk_x, int64_t p_chunk_z) const;
 
+	struct Building {
+		uint64_t id;
+		double x, z, width, depth, height, base_y;
+		int64_t durability, category, floors;
+	};
+	// Lifetime is one L1 query. Buildings are generated from their 64 m owner bucket.
+	class BuildingQuery;
+
 	/// 扫描区块周边 L1 格（chebyshev 环 0..max_ring_cells），返回最近城市锚点：
 	/// { exists, l1_x, l1_z, anchor_wx, anchor_wz, radius_m, chunk_x, chunk_z }。
 	Dictionary find_city_near(int64_t p_chunk_x, int64_t p_chunk_z, int64_t p_max_ring_cells) const;
@@ -163,6 +172,9 @@ private:
 	bool initialized = false;
 	Ref<GigantTerrainHeight> height; ///< 权威高度源（setup 后只读采样）
 
+	Dictionary _generate_chunk(int64_t p_chunk_x, int64_t p_chunk_z, std::vector<Building> *p_buildings_only,
+			const std::vector<CityAnchor> *p_region = nullptr) const;
+
 	// ---- L1 ----
 	/// L1 格锚点判定（存在性 + 禁建校验）；不存在时 exists=false。
 	void _city_anchor(int64_t p_l1_x, int64_t p_l1_z, CityAnchor &r_out) const;
@@ -201,6 +213,16 @@ private:
 	double _layer_at(double p_wx, double p_wz, const char *p_layer) const;
 	/// 权威静态高度（不含陨坑；ADR-15 §6）。
 	double _height_at(double p_wx, double p_wz) const;
+};
+
+class GigantCityGenerator::BuildingQuery {
+public:
+	explicit BuildingQuery(const GigantCityGenerator &p_city) : city(p_city) {}
+	std::vector<Building> buildings_at(gigant::ChunkCoord p_chunk);
+
+private:
+	const GigantCityGenerator &city;
+	std::unordered_map<gigant::ChunkCoord, std::vector<CityAnchor>, gigant::ChunkHash> anchors_by_region;
 };
 
 } // namespace godot

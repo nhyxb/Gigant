@@ -111,7 +111,7 @@ func _test_routes_and_actions() -> void:
 		var pos := _relative(state.position)
 		var run := Vector2(pos.x - previous.x, pos.z - previous.z).length()
 		if run > 0.01:
-			valid_grade = valid_grade and absf(pos.y - previous.y) <= 0.4001 * run
+			valid_grade = valid_grade and absf(pos.y - previous.y) <= 0.12 * float(state.height_m)
 		previous = pos
 	_expect(repeatable and found_open_ground and valid_grade and walked_again,
 		"seeded open-country routes respect slope, repeat exactly and cycle walk/sit/rise/walk")
@@ -149,6 +149,88 @@ func _test_routes_and_actions() -> void:
 			if followed_road:
 				break
 	_expect(followed_road, "prefers a waypoint on the real road segment over nearby open ground")
+
+
+func _test_river_crossing() -> void:
+	# A generated river near the city with a 0.96 local grade on its bank.
+	const X := 45336.0
+	const START := 3930.0
+	const FAR_BANK := 4030.0
+	_expect(_height.sample_world_river(X, START) == 0.0 and _height.sample_world_river(X, FAR_BANK) == 0.0
+		and _height.sample_world_river(X, 3950.0) < -0.12
+		and absf(_height.sample_world_base(X, 3950.5) - _height.sample_world_base(X, 3950.0)) > 0.40 * 0.5,
+		"river fixture crosses a bank that exceeds the old local grade limit")
+
+	for tier in [0, 3]:
+		var giant := _giant(tier, Vector3(X, 0.0, START))
+		var profile := GigantGiantSimulation.get_profile(tier)
+		var average_speed: float = profile.active_walk_speed_mps / (1.0 + profile.apex_hold_s)
+		var deepest_river := 0.0
+		for frame in ceili((FAR_BANK - START + 5.0) / average_speed * 60.0):
+			giant.step_controlled(1.0 / 60.0, Vector2(0, 1))
+			var pos := _relative(giant.get_state().position)
+			deepest_river = minf(deepest_river, _height.sample_world_river(pos.x, pos.z))
+		var end := _relative(giant.get_state().position)
+		_expect(end.z > FAR_BANK and deepest_river < -1.0, "controlled tier %d fords the river (z=%.2f)" % [tier, end.z])
+		print("[stage3-roaming] %.0f m controlled crossing %.2f m" % [GigantGiantSimulation.get_profile(tier).height_m, end.z - START])
+
+	var ai := _giant(0, Vector3(X, 0.0, START))
+	for tick in 64:
+		ai.step(0.25, 0, 0, Vector3(X, 0.0, FAR_BANK + 1760.0))
+	var ai_end := _relative(ai.get_state().position)
+	_expect(ai.get_state().simulation == S2 and ai_end.z > FAR_BANK and absf(ai_end.x - X) < 1.0,
+		"S2 AI can ford the same river on its direct return route (z=%.2f)" % ai_end.z)
+	print("[stage3-roaming] S2 river crossing %.2f m, dry bank at %.2f m" % [ai_end.z - START, FAR_BANK - START])
+
+	# A dry mountain slope with more than 6.4 m of relief across two strides.
+	const RIDGE := Vector3(59978.0, 0.0, 76719.0)
+	var relief := absf(_height.sample_world_base(RIDGE.x, RIDGE.z + 8.0) - _height.sample_world_base(RIDGE.x, RIDGE.z - 8.0))
+	_expect(relief > 6.4, "ridge fixture exceeds the two-stride grade limit")
+	var ridge := _giant(0, RIDGE)
+	var start := _relative(ridge.get_state().position)
+	for frame in 60:
+		ridge.step_controlled(1.0 / 60.0, Vector2(0, 1))
+	var end := _relative(ridge.get_state().position)
+	_expect(start.distance_to(end) < 0.01, "dry macro slope still blocks the giant")
+
+
+func _test_apex_timing() -> void:
+	const DT := 0.005
+	var previous_hold := 0.0
+	for tier in range(GigantGiantSimulation.MAX_TIER + 1):
+		var giant := _giant(tier, Vector3.ZERO)
+		var profile := GigantGiantSimulation.get_profile(tier)
+		var hold: float = profile.apex_hold_s
+		var prior := giant.get_state()
+		var hold_frames := [0, 0]
+		var full_speed_frames := 0
+		var clean_freeze := true
+		for frame in ceili((2.0 + hold * 2.0 + 0.02) / DT):
+			var looking_during_hold: bool = hold_frames[0] == 2
+			giant.step_controlled(DT, Vector2.RIGHT if looking_during_hold else Vector2.DOWN)
+			var state := giant.get_state()
+			if state.gait_holding:
+				var foot := 0 if float(state.gait_phase) < 0.5 else 1
+				hold_frames[foot] += 1
+				if prior.gait_holding:
+					clean_freeze = (clean_freeze and state.gait_phase == prior.gait_phase
+						and state.position == prior.position and state.yaw_radians == prior.yaw_radians)
+			elif not prior.gait_holding:
+				var phase_step := fposmod(float(state.gait_phase) - float(prior.gait_phase), 1.0)
+				var distance := _relative(state.position) - _relative(prior.position)
+				var horizontal := Vector2(distance.x, distance.z).length()
+				clean_freeze = (clean_freeze and absf(phase_step - DT / 2.0) < 0.000001
+					and absf(horizontal - profile.active_walk_speed_mps * DT) < 0.003)
+				full_speed_frames += 1
+			prior = state
+		_expect(clean_freeze and full_speed_frames > 200 and hold > previous_hold
+			and absf(hold_frames[0] * DT - hold) <= DT
+			and absf(hold_frames[1] * DT - hold) <= DT,
+			"%.0f m has two complete holds at zero speed and the same active phase rate" % profile.height_m)
+		previous_hold = hold
+		if tier in [0, 3, 5, 6]:
+			print("[stage3-roaming] height=%.0fm pause=%.3fs / %.3fs active phase=0.5/s" %
+				[profile.height_m, hold_frames[0] * DT, hold_frames[1] * DT])
 
 
 func _test_scaling_and_scheduler() -> void:
@@ -201,8 +283,8 @@ func _test_scaling_and_scheduler() -> void:
 	_expect(giant.request_tier_step(1, 0.5), "accept half-second upgrade")
 	event = giant.step(0.5, 0, 0, Vector3.ZERO)
 	scheduler.sync_giant(giant)
-	_expect(event.get("revision") == 2 and event.get("to_tier") == 2 and not giant.request_tier_step(1)
-		and scheduler.get_ring_stats(STREAM_S2).radius_m == 7000.0, "highest tier and scheduler limit")
+	_expect(event.get("revision") == 2 and event.get("to_tier") == 2 and giant.get_state()["can_increase_tier"]
+		and scheduler.get_ring_stats(STREAM_S2).radius_m == 7000.0, "legacy 200 m tier remains extensible and keeps its scheduler radius")
 	_expect(giant.request_tier_step(-1, 1.0) and giant.step(0.999, 0, 0, Vector3.ZERO).is_empty()
 		and not giant.can_attack(), "one-second downgrade remains locked before the endpoint")
 	event = giant.step(0.001, 0, 0, Vector3.ZERO)
@@ -222,6 +304,8 @@ func _run() -> void:
 	_expect(_android.load_from_file("res://data/profiles/gigant_profile_android.json"), "load Android quality")
 	_test_boundary_and_lod()
 	_test_routes_and_actions()
+	_test_river_crossing()
+	_test_apex_timing()
 	_test_scaling_and_scheduler()
 	print("[stage3-roaming] ", "PASS" if _failures == 0 else "FAIL (%d)" % _failures)
 	quit(1 if _failures else 0)

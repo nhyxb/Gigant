@@ -19,6 +19,7 @@
 #include "gigant_terrain.h"
 #include "gigant_terrain_height.h"
 #include "gigant_test_node.h"
+#include "gigant_world_core.h"
 
 using namespace godot;
 
@@ -52,6 +53,7 @@ void initialize_gigant_module(ModuleInitializationLevel p_level) {
 	GDREGISTER_CLASS(GigantCityGenerator);
 	// 阶段 2 第三步（ADR-17）：分组 MultiMesh 城市渲染与 S0/S1/桥梁/浮动原点管理器。
 	GDREGISTER_CLASS(GigantCityRenderer);
+	GDREGISTER_CLASS(GigantWorldCore);
 	GDREGISTER_CLASS(GigantGiantSimulation);
 	GDREGISTER_CLASS(GigantFootIK);
 }

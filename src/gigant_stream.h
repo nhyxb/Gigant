@@ -2,6 +2,8 @@
 #define GIGANT_STREAM_H
 
 #include <godot_cpp/classes/node.hpp>
+#include <godot_cpp/classes/character_body3d.hpp>
+#include <godot_cpp/core/object.hpp>
 #include <godot_cpp/classes/static_body3d.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
@@ -10,6 +12,7 @@
 #include "gigant_city.h"
 #include "gigant_profile.h"
 #include "gigant_terrain_height.h"
+#include "gigant_world_core.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -67,6 +70,9 @@ public:
 	/// 高度清单的同时生成城市区块负载（纯数据，随 ready→主线程批量提交通路流转，
 	/// 进 LRU 缓存）。应在 setup 后、首个 set_center_global 前调用（已入队任务不追溯）。
 	void set_city_generator(const Ref<GigantCityGenerator> &p_gen);
+
+	void set_world_core(const Ref<GigantWorldCore> &p_core);
+	void update_footprint_proxy(CharacterBody3D *p_human);
 
 	/// 每帧传入参考点（主角/相机）全局位置（ADR-08 标准形）。
 	void set_center_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset);
@@ -228,6 +234,22 @@ private:
 	int64_t tasks_off_main = 0;
 	int64_t physics_map_writes = 0; ///< 载入时一次性写入计数（每区块恰 1 次）
 	int64_t physics_map_overwrites = 0; ///< 运行时覆写计数（必须恒 0，ADR-05）
+
+	// ADR-05: a single human-local patch, with exceptions scoped to that body.
+	static constexpr int PROXY_SIDE = 8;
+	static constexpr int PROXY_POINTS = (PROXY_SIDE + 1) * (PROXY_SIDE + 1);
+	Ref<GigantWorldCore> world_core;
+	StaticBody3D *footprint_proxy = nullptr;
+	ObjectID proxy_human;
+	RID proxy_human_rid;
+	int64_t proxy_x = 0, proxy_z = 0;
+	std::array<int16_t, PROXY_POINTS> proxy_heights{};
+	std::vector<RID> proxy_exceptions;
+	int64_t proxy_builds = 0;
+	int64_t proxy_shapes = 0;
+	double origin_off_y = 0.0;
+	void _release_footprint_proxy();
+	void _remove_footprint_exception(const RID &p_tile);
 
 	// ---- 内部 ----
 	bool initialized = false;

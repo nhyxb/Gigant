@@ -6,6 +6,46 @@
 - 架构决策基线：[巨人架构评审.md](巨人架构评审.md)
 - 设计基线：[Godot 4 无限单巨人游戏设计文档（v3.2）](<Godot 4 无限单巨人游戏设计文档（v3.2）.md>)
 - 构建管线决策：[docs/adr/ADR-07-gdextension-build-pipeline.md](docs/adr/ADR-07-gdextension-build-pipeline.md)
+- 许可证：[MIT](LICENSE)
+
+## 仓库内容与第三方资产
+
+本仓库**只收录源码与设计/决策文档**，不包含任何第三方美术资产：
+
+| 纳入 | 说明 |
+| :-- | :-- |
+| 源码 | C++ GDExtension（`src/`、`SConstruct`、`gigant.gdextension`）、GDScript 胶水与测试（`scripts/`、`scenes/`、`tests/`） |
+| 配置与纯数据 | `project.godot`、`export_presets.cfg`、双端质量 Profile JSON、地形 shader、Environment 资源、仅含骨骼关键帧的步态库 `data/animations/gba_walk.res`（**不含模型/贴图/音频**） |
+| 文档 | `AGENTS.md`、架构评审、《设计文档 v3.2》、`docs/adr/` 下 ADR-05 ~ ADR-19 共 15 份决策记录 |
+
+| 排除 | 原因 |
+| :-- | :-- |
+| `assets/external/`（低模日式城镇建筑包、角色模型 `giant.vrm`） | 第三方非开源美术素材，`.gitignore` 整目录忽略，**严禁入库**（[ADR-17](docs/adr/ADR-17-stage2-assets-multimesh-env.md)） |
+| `bin/`、`builds/`、`.godot/`、`.sconsign.dblite`、`.venv/`、`*.log` | GDExtension 编译产物、导出包、导入缓存、SCons 签名库、本地虚拟环境与运行日志 |
+
+**没有外部美术包也能跑**：代码对 `assets/external/` 一律采用运行时存在性探测，**严禁静态 `preload`**
+（[ADR-17](docs/adr/ADR-17-stage2-assets-multimesh-env.md)），缺失时自动回退程序化白模——城市建筑换成
+程序化低面数占位体（LOD0/LOD1 + 统一材质），巨人换成程序化白模骨架并复用同一套 GBA 采样步态。
+因此克隆后不装任何外部素材也能零报错启动主场景。
+
+需要真实美术包时，放回下列路径即自动接管，无需改代码：
+
+```text
+assets/external/LowPolyJapaneseTownBuildings/   # 城市建筑包（ADR-17 §2）
+assets/external/characters/giant.vrm            # 巨人角色模型（.glb 亦可）
+user://custom_models/giant.vrm                  # 或用户目录，优先级更高
+```
+
+克隆时必须带上 `godot-cpp` submodule：
+
+```bash
+git clone --recurse-submodules <repo-url>
+```
+
+## 许可证
+
+代码与文档以 [MIT](LICENSE) 发布。仓库内**不含**第三方美术资产；若你自行加入外部素材包，它们各自遵循
+原始授权，MIT 不覆盖这些素材。
 
 ## 当前进度
 

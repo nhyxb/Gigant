@@ -42,6 +42,78 @@ class Rig:
 		return rest_to_rig * skeleton.get_bone_global_rest(bone).origin
 
 
+## Clone the validated visual hierarchy before attaching any runtime modifiers.
+## Keep skin, animation paths and material resources shared with the original.
+static func clone_visual_rig(source: Rig) -> Rig:
+	if source.source == "whitebox":
+		return make_whitebox(Color("535b65"))
+	var copy := Rig.new()
+	copy.root = source.root.duplicate(0) as Node3D
+	copy.skeleton = _clone_node(source.root, copy.root, source.skeleton) as Skeleton3D
+	copy.bones = source.bones
+	copy.source = source.source
+	copy.format_version = source.format_version
+	copy.rest_to_rig = source.rest_to_rig
+	copy.normalized_bounds = source.normalized_bounds
+	copy.seat_from_hips = source.seat_from_hips
+	copy.clips = source.clips
+	if source.player != null:
+		copy.player = _clone_node(source.root, copy.root, source.player) as AnimationPlayer
+	# Node.duplicate can rename anonymous nodes. Rebind the mesh by the
+	# structure of the cloned subtree, rather than retaining an old NodePath.
+	for mesh: MeshInstance3D in source.root.find_children("*", "MeshInstance3D", true, false):
+		var bound := mesh.get_node_or_null(mesh.skeleton)
+		if not bound is Skeleton3D or not source.root.is_ancestor_of(bound):
+			continue
+		var cloned_mesh := _clone_node(source.root, copy.root, mesh) as MeshInstance3D
+		var cloned_skeleton := _clone_node(source.root, copy.root, bound) as Skeleton3D
+		cloned_mesh.skeleton = cloned_mesh.get_path_to(cloned_skeleton)
+	return copy
+
+
+static func _clone_node(source: Node, copy: Node, node: Node) -> Node:
+	if node == source:
+		return copy
+	return _clone_node(source, copy, node.get_parent()).get_child(node.get_index())
+
+
+## Use Godot's mesh simplifier, preserving skin weights, UVs and material alpha.
+## Pin a reduced index buffer: a giant shadow's orthographic footprint is always
+## large in its 256 px viewport and distance-driven automatic LOD will not fire.
+static func reduced_visual_mesh(source: Mesh) -> Mesh:
+	if not source is ArrayMesh:
+		return source
+	var importer := ImporterMesh.from_mesh(source)
+	if importer == null:
+		return source
+	importer.generate_lods(60.0, 25.0, [])
+	var reduced := ArrayMesh.new()
+	reduced.blend_shape_mode = source.blend_shape_mode
+	for shape in importer.get_blend_shape_count():
+		reduced.add_blend_shape(importer.get_blend_shape_name(shape))
+	var simplified := false
+	for surface in importer.get_surface_count():
+		var arrays := importer.get_surface_arrays(surface)
+		var original: PackedInt32Array = arrays[Mesh.ARRAY_INDEX] if arrays[Mesh.ARRAY_INDEX] != null else PackedInt32Array()
+		if original.size() >= 192:
+			for level in importer.get_surface_lod_count(surface):
+				var indices := importer.get_surface_lod_indices(surface, level)
+				if indices.is_empty() or indices.size() >= original.size():
+					continue
+				arrays[Mesh.ARRAY_INDEX] = indices
+				simplified = true
+				if indices.size() <= original.size() * 0.28:
+					break
+		var shapes: Array[Array] = []
+		for shape in importer.get_blend_shape_count():
+			shapes.append(importer.get_surface_blend_shape_arrays(surface, shape))
+		reduced.add_surface_from_arrays(importer.get_surface_primitive_type(surface),
+				arrays, shapes, {}, importer.get_surface_format(surface))
+		reduced.surface_set_material(surface, importer.get_surface_material(surface))
+		reduced.surface_set_name(surface, importer.get_surface_name(surface))
+	return reduced if simplified and reduced.get_surface_count() == source.get_surface_count() else source
+
+
 static func load_character(paths: Array[String] = CANDIDATES) -> Rig:
 	for path in paths:
 		if FileAccess.file_exists(path):

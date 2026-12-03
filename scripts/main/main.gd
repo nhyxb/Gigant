@@ -237,7 +237,8 @@ func _physics_process(delta: float) -> void:
 		giant.set_render_spaces(
 				_giant_presentation.foreground if visual_height >= GiantPresentation.FOREGROUND_HEIGHT_M else null,
 				_giant_presentation.silhouette if visual_height >= GiantPresentation.SHADOW_HEIGHT_M else null)
-	giant.present(state, delta)
+	var observer_at := camera.global_position if _role == Role.HUMAN else Vector3.INF
+	giant.present(state, delta, observer_at, camera.fov, get_viewport().get_visible_rect().size.y)
 	var impacts := world.authority.drain_impacts()
 	world.present_impacts(impacts)
 	for impact: Dictionary in impacts:
@@ -270,9 +271,13 @@ func _process(delta: float) -> void:
 	var giant_observer := _role == Role.GIANT
 	var view := camera.get_global_transform_interpolated()
 	var view_start := Time.get_ticks_usec() if _metrics_enabled else 0
+	var actor_far := 0.0
+	if _role == Role.HUMAN:
+		var size := get_viewport().get_visible_rect().size
+		actor_far = giant.human_actor_far(view, camera.fov, size.x / maxf(size.y, 1.0))
 	world.update_view(giant if giant_observer else human, camera, view,
 			giant.collision_height_m if giant_observer else 0.0, delta,
-			giant.interpolated_visual_height() if giant_observer else 0.0, _metrics_enabled)
+			giant.interpolated_visual_height() if giant_observer else 0.0, _metrics_enabled, actor_far)
 	var present_start := Time.get_ticks_usec() if _metrics_enabled else 0
 	_update_shake(delta)
 	if _giant_presentation:

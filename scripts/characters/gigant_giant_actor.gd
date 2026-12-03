@@ -37,7 +37,17 @@ var _support_anchor := Vector3.ZERO
 var _support_release := 0.0
 
 var _distant: Loader.Rig
-var _proxy_mesh: MeshInstance3D
+var _proxy_meshes: Array[MeshInstance3D] = []
+var _proxy_full: Array[Mesh] = []
+var _proxy_reduced: Array[Mesh] = []
+var _proxy_full_detail := false
+# Fraction of the vertical FOV occupied by the giant; hysteresis avoids
+# switching the visible skin repeatedly during camera interpolation.
+const PROXY_FULL_ENTER := 0.32
+const PROXY_FULL_EXIT := 0.24
+const HUMAN_S2_SHOW_PX := 5.0
+const HUMAN_S2_HIDE_PX := 3.0
+var _human_s2_visible := false
 var _walk: GbaWalk
 var _stop: GbaWalkStop
 var _distant_walk: GbaWalk
@@ -110,11 +120,22 @@ func setup(world_height: GigantTerrainHeight, origin: GigantFloatingOrigin, path
 		_mesh_shadow_modes[mesh] = mesh.cast_shadow
 	rig.root.name = "DetailedGiant"
 	add_child(rig.root)
-	_distant = Loader.make_whitebox(Color("535b65"))
+	_distant = Loader.clone_visual_rig(rig)
 	_distant.root.name = "DistantSilhouette"
-	add_child(_distant.root)
-	_proxy_mesh = _distant.skeleton.get_child(0) as MeshInstance3D
 	_distant.root.hide()
+	var reductions := {}
+	for mesh: MeshInstance3D in _distant.root.find_children("*", "MeshInstance3D", true, false):
+		if mesh.mesh == null:
+			continue
+		var full := mesh.mesh
+		if not reductions.has(full):
+			reductions[full] = full if rig.source == "whitebox" else Loader.reduced_visual_mesh(full)
+		_proxy_meshes.append(mesh)
+		_proxy_full.append(full)
+		_proxy_reduced.append(reductions[full])
+		mesh.mesh = reductions[full]
+		mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(_distant.root)
 	_walk = GbaWalk.new(rig)
 	_stop = GbaWalkStop.new(rig)
 	_distant_walk = GbaWalk.new(_distant)
@@ -185,6 +206,12 @@ func _capture_ik() -> void:
 	_solved = ik.get_last_solve()["feet"]
 	_solved_height = visual_height_m
 	_solved_root = global_position
+	# The shadow/low-detail caster follows the final S0 pose, including IK.
+	if rig.root.visible and _distant.root.visible:
+		for i in rig.skeleton.get_bone_count():
+			_distant.skeleton.set_bone_pose_position(i, rig.skeleton.get_bone_pose_position(i))
+			_distant.skeleton.set_bone_pose_rotation(i, rig.skeleton.get_bone_pose_rotation(i))
+			_distant.skeleton.set_bone_pose_scale(i, rig.skeleton.get_bone_pose_scale(i))
 
 
 func get_ik_bindings() -> int:
@@ -244,7 +271,61 @@ func interpolated_visual_height() -> float:
 	return lerpf(_previous_visual_height_m, visual_height_m, Engine.get_physics_interpolation_fraction())
 
 
-func present(state: Dictionary, delta: float) -> void:
+func _set_proxy_detail(full_detail: bool) -> void:
+	if full_detail == _proxy_full_detail:
+		return
+	_proxy_full_detail = full_detail
+	for i in _proxy_meshes.size():
+		_proxy_meshes[i].mesh = _proxy_full[i] if full_detail else _proxy_reduced[i]
+
+
+func _proxy_screen_fraction(observer_at: Vector3, vertical_fov: float, height_m: float) -> float:
+	if not observer_at.is_finite():
+		return 0.0
+	var to_base := global_position - observer_at
+	var to_top := to_base + Vector3.UP * height_m
+	return to_base.angle_to(to_top) / deg_to_rad(maxf(vertical_fov, 1.0))
+
+
+## Conservative visual extent (skin, turn, stride and crouch), in the
+## interpolated main camera's view space. The terrain remains on its own budget.
+func human_actor_far(view: Transform3D, vertical_fov: float, aspect: float) -> float:
+	if not rig.root.visible and not _distant.root.visible:
+		return 0.0
+	var h := interpolated_visual_height()
+	var shape := rig.normalized_bounds
+	# Allow horizontal motion of arms/feet and small IK excursions.
+	shape = shape.grow(0.26)
+	var location := get_global_transform_interpolated()
+	var body := Transform3D(location.basis.scaled(Vector3.ONE * h), location.origin)
+	var to_view := view.affine_inverse() * body
+	var tan_half_y := tan(deg_to_rad(vertical_fov * 0.5))
+	var tan_half_x := tan_half_y * aspect
+	var depth := 0.0
+	var outside_all := 31
+	for i in 8:
+		var point := to_view * shape.get_endpoint(i)
+		var z := -point.z
+		depth = maxf(depth, z)
+		var outside := 0
+		if z <= 0.06:
+			outside |= 1
+		if point.x < -z * tan_half_x:
+			outside |= 2
+		if point.x > z * tan_half_x:
+			outside |= 4
+		if point.y < -z * tan_half_y:
+			outside |= 8
+		if point.y > z * tan_half_y:
+			outside |= 16
+		outside_all &= outside
+	if outside_all != 0:
+		return 0.0
+	return depth + maxf(8.0, h * 0.02)
+
+
+func present(state: Dictionary, delta: float, observer_at := Vector3.INF,
+		observer_fov := 70.0, observer_pixels := 0.0) -> void:
 	var location: Dictionary = state["position"]
 	global_position = _origin.local_from_global(location["chunk_x"], location["chunk_z"], location["offset"])
 	rotation.y = state["yaw_radians"]
@@ -252,15 +333,24 @@ func present(state: Dictionary, delta: float) -> void:
 	_update_impact_jolt(delta)
 
 	var mode := int(state["simulation"])
-	rig.root.visible = mode == GigantGiantSimulation.S0
-	_distant.root.visible = mode != GigantGiantSimulation.S2
-	_proxy_mesh.cast_shadow = (GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
-			if rig.root.visible and not _silhouette_parent else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF)
 	sitting_amount = _sit_amount(state)
-
 	_previous_visual_height_m = visual_height_m
 	visual_height_m = float(state["visual_scale"]) * 50.0
 	var height_m := visual_height_m
+	var screen_fraction := _proxy_screen_fraction(observer_at, observer_fov, height_m)
+	var s2_threshold := HUMAN_S2_HIDE_PX if _human_s2_visible else HUMAN_S2_SHOW_PX
+	_human_s2_visible = screen_fraction * observer_pixels >= s2_threshold
+	var was_proxy_visible := _distant.root.visible
+	rig.root.visible = mode == GigantGiantSimulation.S0
+	_distant.root.visible = mode != GigantGiantSimulation.S2 or _human_s2_visible
+	var cast_mode := (GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
+			if rig.root.visible and not _silhouette_parent else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF)
+	for mesh: MeshInstance3D in _proxy_meshes:
+		if mesh.cast_shadow != cast_mode:
+			mesh.cast_shadow = cast_mode
+	var detail_threshold := PROXY_FULL_EXIT if _proxy_full_detail else PROXY_FULL_ENTER
+	_set_proxy_detail(mode == GigantGiantSimulation.S1 and not _silhouette_parent
+			and screen_fraction >= detail_threshold)
 	var breath_scale := clampf(log(maxf(height_m, 50.0) / 50.0) / log(64.0), 0.0, 1.0)
 	_time += delta
 	_breath_phase = fposmod(_breath_phase + delta * lerpf(1.45, 0.85, breath_scale), TAU)
@@ -321,11 +411,17 @@ func present(state: Dictionary, delta: float) -> void:
 		_distant.root.scale = Vector3.ONE * (1.0 if _silhouette_parent else height_m)
 		if _silhouette_parent:
 			_distant.root.rotation.y = rotation.y
-		_distant_time += delta
-		if _distant_time >= 0.08 or state_changed or _silhouette_parent:
-			_distant_walk.sample(_gait, height_m, swing_window_s)
-			_pose(_distant, state, _distant_walk, _distant_stop, false)
-			_distant_time = 0.0
+		# S0 copies the finalized pose in the modifier callback. Beyond it
+		# the proxy uses the cheaper pose path, without changing simulation.
+		if mode != GigantGiantSimulation.S0:
+			_distant_time += delta
+			var pose_interval := 0.12 if mode == GigantGiantSimulation.S2 else 0.08
+			if _distant_time >= pose_interval or state_changed or _proxy_full_detail or not was_proxy_visible:
+				_distant_walk.sample(_gait, height_m, swing_window_s)
+				_pose(_distant, state, _distant_walk, _distant_stop, false)
+				_distant_time = 0.0
+		else:
+			_distant_time = 0.08
 
 
 func _handle_state_transitions(next_action: int, moving: bool, next_stop_phase: int,

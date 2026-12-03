@@ -61,6 +61,7 @@ var metrics_scroll_usec := 0
 var metrics_horizon_usec := 0
 var metrics_surface_flush_usec := 0
 var _sky_blend := 0.0
+var _terrain_view_far_m := 0.0
 var _clouds := MeshInstance3D.new()
 var _cloud_material: ShaderMaterial
 
@@ -178,7 +179,7 @@ func local_point(coord: Dictionary) -> Vector3:
 
 
 func update_view(actor: Node3D, camera: Camera3D, view_transform: Transform3D, giant_height_m := 0.0,
-		delta := 1.0 / 60.0, visual_height_m := -1.0, measure := false) -> void:
+		delta := 1.0 / 60.0, visual_height_m := -1.0, measure := false, actor_far_m := 0.0) -> void:
 	var center := origin.global_from_local(actor.global_position)
 	var camera_position := view_transform.origin
 	var view := origin.global_from_local(camera_position)
@@ -203,7 +204,7 @@ func update_view(actor: Node3D, camera: Camera3D, view_transform: Transform3D, g
 	if measure:
 		metrics_scroll_usec = Time.get_ticks_usec() - started
 		started = Time.get_ticks_usec()
-	_update_camera_range(camera, camera_position, giant_observer)
+	_update_camera_range(camera, camera_position, giant_observer, actor_far_m)
 	if measure:
 		metrics_horizon_usec = Time.get_ticks_usec() - started
 	_update_macro_view(visual_height, camera_position, view, camera.far, delta)
@@ -227,7 +228,8 @@ func _update_footprints(camera: Camera3D, view_transform: Transform3D) -> void:
 	# projected size before any geometry is produced (ADR-20 表现层附录 §4).
 	var size := camera.get_viewport().get_visible_rect().size
 	var pixels_per_metre := size.y / (2.0 * tan(deg_to_rad(camera.fov * 0.5)))
-	footprints.update_view(view_transform, pixels_per_metre, size, camera.far,
+	var outline_far_m := minf(camera.far, _terrain_view_far_m) if _terrain_view_far_m > 0.0 else camera.far
+	footprints.update_view(view_transform, pixels_per_metre, size, outline_far_m,
 			origin.get_origin_chunk_x(), origin.get_origin_chunk_z(), origin.get_origin_offset())
 
 
@@ -339,7 +341,8 @@ func set_city_view(giant_height_m: float) -> void:
 		city_renderer.set_palette_only(palette)
 
 
-func _update_camera_range(camera: Camera3D, camera_position: Vector3, giant_observer: bool) -> void:
+func _update_camera_range(camera: Camera3D, camera_position: Vector3, giant_observer: bool,
+		actor_far_m := 0.0) -> void:
 	var eye_height := maxf(camera_position.y - ground_at(camera_position), 1.0)
 	var size := camera.get_viewport().get_visible_rect().size
 	var aspect := size.x / maxf(size.y, 1.0)
@@ -350,8 +353,20 @@ func _update_camera_range(camera: Camera3D, camera_position: Vector3, giant_obse
 	var target_far := maxf(2600.0, (eye_height + 320.0) * 6.0) if giant_observer else 9500.0
 	var coverage := terrain.update_horizon(target_far * frustum_radius_per_meter, not giant_observer)
 	camera.near = maxf(0.30, eye_height / 4096.0) if giant_observer else 0.06
-	camera.far = maxf(camera.near + 1.0, minf(target_far, coverage / frustum_radius_per_meter))
-	terrain.set_horizon_far(camera.far if giant_observer else 0.0)
+	_terrain_view_far_m = maxf(camera.near + 1.0, minf(target_far, coverage / frustum_radius_per_meter))
+	# Extend only depth, not streaming, so buildings and ground still occlude
+	# the oversized avatar naturally. Reuse the terrain's sky-edge blend rather
+	# than showing the rectangular outer ring behind the newly visible giant.
+	camera.far = _terrain_view_far_m if giant_observer else maxf(_terrain_view_far_m, actor_far_m)
+	if giant_observer:
+		terrain.set_horizon_far(_terrain_view_far_m)
+	elif camera.far > _terrain_view_far_m + 0.05:
+		# Negative carries the real horizontal terrain coverage, not the old
+		# conservative depth cap. Keep drawing the already-loaded coarse land
+		# beneath distant scenery and fade only its final edge into the sky.
+		terrain.set_horizon_far(-coverage)
+	else:
+		terrain.set_horizon_far(0.0)
 
 
 func _pick_spawn() -> Dictionary:

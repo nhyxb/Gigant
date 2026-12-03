@@ -148,6 +148,12 @@ void fragment() {
 	float horizon = 0.0;
 	if (u_horizon_far > 0.0) {
 		horizon = smoothstep(0.61, 0.98, -VERTEX.z / u_horizon_far);
+	} else if (u_horizon_far < 0.0) {
+		// Human observer looking at a giant beyond its normal terrain depth.
+		// Use the guaranteed circle inside the coarse square, with the same sky
+		// at every point around the edge instead of exposing a rectangular seam.
+		float radial = distance(v_world.xz, CAMERA_POSITION_WORLD.xz) / -u_horizon_far;
+		horizon = smoothstep(0.89, 0.99, radial);
 	}
 	// The last ground pixels emit exactly the background sky in the same ray
 	// direction. Both are tone-mapped by the same world viewport.

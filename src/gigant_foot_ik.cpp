@@ -29,6 +29,10 @@ void GigantFootIK::set_terrain_height(const Ref<GigantTerrainHeight> &p_height) 
 	height = p_height;
 }
 
+void GigantFootIK::set_world_core(const Ref<GigantWorldCore> &p_core) {
+	world_core = p_core;
+}
+
 void GigantFootIK::set_origin_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset) {
 	if (!p_offset.is_finite()) {
 		return;
@@ -121,7 +125,12 @@ float GigantFootIK::sample_ground(const Vector3 &p_probe, PhysicsDirectSpaceStat
 			return Vector3(hit[hit_position_key]).y;
 		}
 	}
-	return height->sample_world_base(origin_x + p_probe.x, origin_z + p_probe.z) - origin_y;
+	// Base land plus the L0 depressions and rims: the surface the Clipmap and the
+	// human footprint proxy draw.
+	const double x = origin_x + p_probe.x;
+	const double z = origin_z + p_probe.z;
+	const double ground = height->sample_world_base(x, z) + (world_core.is_null() ? 0.0 : world_core->height_delta(x, z));
+	return ground - origin_y;
 }
 
 GigantFootIK::FootPose GigantFootIK::solve_leg(const std::array<Transform3D, 3> &p_bones, const FootInput &p_input,
@@ -332,6 +341,7 @@ Dictionary GigantFootIK::get_last_solve() const {
 
 void GigantFootIK::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_terrain_height", "height"), &GigantFootIK::set_terrain_height);
+	ClassDB::bind_method(D_METHOD("set_world_core", "core"), &GigantFootIK::set_world_core);
 	ClassDB::bind_method(D_METHOD("set_origin_global", "chunk_x", "chunk_z", "offset"), &GigantFootIK::set_origin_global);
 	ClassDB::bind_method(D_METHOD("set_leg", "foot", "hip", "knee", "ankle"), &GigantFootIK::set_leg);
 	ClassDB::bind_method(D_METHOD("set_sole", "length_m", "width_m", "ankle_drop_m", "points_per_foot"), &GigantFootIK::set_sole, DEFVAL(4));

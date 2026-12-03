@@ -168,9 +168,28 @@ func _run() -> void:
 	_expect(giant_round.giant.sitting_amount > 0.99 and seat_count[0] == 1, "seated pose and contact hook")
 	var seat: CollisionShape3D = giant_round.giant.get_node("GiantContacts/Seat")
 	_expect(not seat.disabled and giant_round.giant.touches_human(seat.global_position, 0.27), "seat uses live contact contour")
+	# ADR-20：根节点与鞋底读取「基准高度 + L0 当前差分」，不再浮在自己压出的坑上方。
+	var seated_gap: float = giant_round.giant.global_position.y - giant_round.world.ground_at(giant_round.giant.global_position, true)
+	_expect(absf(seated_gap) < 0.01, "seated root rests on the seat crater it wrote (%.3f m)" % seated_gap)
 	giant_round.hud.action_requested.emit(&"sit")
 	await _frames(50)
 	_expect(is_zero_approx(giant_round.giant.sitting_amount) and seat.disabled, "rise clears seat contour")
+	var risen_gap: float = giant_round.giant.global_position.y - giant_round.world.ground_at(giant_round.giant.global_position, true)
+	_expect(absf(risen_gap) < 0.01, "risen root stands on the lowered ground (%.3f m)" % risen_gap)
+	# The sole is supported by its four IK probes, which can bridge a narrower footprint.
+	for foot: Dictionary in giant_round.giant.ik.get_last_solve()["feet"]:
+		var sole: Vector3 = foot["sole"]
+		var forward: Vector3 = foot["forward"]
+		forward.y = 0.0
+		var right := forward.normalized().cross(Vector3.UP)
+		var normal: Vector3 = foot["normal"]
+		var lowest := INF
+		for corner: Vector2 in [Vector2(-1, -1), Vector2(1, -1), Vector2(-1, 1), Vector2(1, 1)]:
+			var shift: Vector3 = right * (corner.x * 1.45) + forward * (corner.y * 3.6)
+			var probe := Vector3(sole.x + shift.x, sole.y - (normal.x * shift.x + normal.z * shift.z) / normal.y, sole.z + shift.z)
+			lowest = minf(lowest, probe.y - giant_round.world.ground_at(probe, true))
+		_expect(foot["grounded"] and lowest > -0.05 and lowest < 0.3,
+				"planted sole rests on the current surface at its probes (%.3f m)" % lowest)
 	giant_round.queue_free()
 	await process_frame
 	var swing_paths: Array[String] = []

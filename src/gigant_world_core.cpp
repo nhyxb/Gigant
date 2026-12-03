@@ -91,7 +91,7 @@ WorldCore::Impact WorldCore::settle(const ContactEvent &event, const GigantCityG
 	const double b = event.length * 0.60;
 	const double reach_x = std::hypot(a * c, b * s);
 	const double reach_z = std::hypot(a * s, b * c);
-	const double depth = (event.kind == SIT_DOWN ? 2.4 : 1.55) * scale;
+	const double depth = contact_depth(event.height, event.kind == SIT_DOWN);
 	GigantCityGenerator::BuildingQuery building_buckets(city);
 	visit_chunks(event.center, shape, MAX_BUILDING_HALF, [&](ChunkCoord key) {
 		MemoryDeltaStore::ChunkChange change;

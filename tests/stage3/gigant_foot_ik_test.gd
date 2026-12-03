@@ -142,13 +142,15 @@ func _verify_rig(result: Dictionary, reachable: bool) -> void:
 			"leg %d applies the solved poses and aligns foot up to the ground normal" % leg)
 
 
-func _verify_terrain_fit(result: Dictionary) -> void:
+func _verify_terrain_fit(result: Dictionary, core: GigantWorldCore = null) -> void:
 	for leg in 2:
 		var x := _offset.x + (-6.0 if leg == 0 else 6.0)
 		var ground: Array[float] = []
 		for corner: Vector2 in CORNERS:
-			ground.push_back(_static_ground(Vector3(x + corner.x * FOOT_WIDTH * 0.5, 0,
-				_offset.z + corner.y * FOOT_LENGTH * 0.5)))
+			var probe := Vector3(x + corner.x * FOOT_WIDTH * 0.5, 0, _offset.z + corner.y * FOOT_LENGTH * 0.5)
+			# The current surface: base land plus the L0 depressions the authority holds.
+			var depression: float = core.height_delta(CHUNK_X * 64.0 + probe.x, CHUNK_Z * 64.0 + probe.z) if core else 0.0
+			ground.push_back(_static_ground(probe) + depression)
 		var dx := (ground[1] + ground[3] - ground[0] - ground[2]) * 0.25
 		var dz := (ground[2] + ground[3] - ground[0] - ground[1]) * 0.25
 		var expected_normal := Vector3(-dx / (FOOT_WIDTH * 0.5), 1, -dz / (FOOT_LENGTH * 0.5)).normalized()
@@ -217,6 +219,22 @@ func _run() -> void:
 	var transformed := await _next_manual()
 	_verify_rig(transformed, true)
 	_skeleton.basis = Basis.IDENTITY
+
+	# ADR-20：权威高度源同样叠加 L0 当前差分，与地表和人类脚印凸包代理读取同一地表。
+	var core := GigantWorldCore.new()
+	var city := GigantCityGenerator.new()
+	_expect(city.setup(SEED, _height) and core.setup(city, _height, SEED), "depression authority for the IK")
+	_expect(core.submit_contact(2, 1, 0, CHUNK_X, CHUNK_Z, Vector3(26, 0, 32), 0.0), "seat contact under the left sole")
+	core.drain_impacts()
+	_skeleton.position.y -= 1.0
+	_ik.set_world_core(core)
+	var depressed := await _next_manual()
+	_verify_rig(depressed, true)
+	_verify_terrain_fit(depressed, core)
+	_expect(depressed.feet[0].sole.y < initial.feet[0].sole.y - 1.0, "left sole settles into the L0 depression under it")
+	_expect(absf(depressed.feet[1].sole.y - initial.feet[1].sole.y) < 0.002, "right sole keeps its height outside the depression")
+	_ik.set_world_core(null)
+	_skeleton.position.y += 1.0
 
 	_skeleton.position.y += 12.0
 	var unreachable := await _next_manual()

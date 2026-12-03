@@ -125,6 +125,7 @@ func setup(world_height: GigantTerrainHeight, origin: GigantFloatingOrigin, path
 	rig.skeleton.modifier_callback_mode_process = Skeleton3D.MODIFIER_CALLBACK_MODE_PROCESS_MANUAL
 	rig.skeleton.add_child(ik)
 	ik.set_terrain_height(_height)
+	ik.set_world_core(authority)
 	ik.modification_processed.connect(_capture_ik)
 	for foot in 2:
 		var leg: Array = Loader.LEGS[foot]
@@ -750,8 +751,10 @@ func _aim_feet(state: Dictionary, height_m: float, stride: float, authored: bool
 func _ground_at(point: Vector3) -> float:
 	var coord := _origin.global_from_local(point)
 	var offset: Vector3 = coord["offset"]
-	return _height.sample_world_base(float(coord["chunk_x"]) * 64.0 + offset.x,
-			float(coord["chunk_z"]) * 64.0 + offset.z) - _origin.get_origin_offset().y
+	var wx := float(coord["chunk_x"]) * 64.0 + offset.x
+	var wz := float(coord["chunk_z"]) * 64.0 + offset.z
+	# Base land plus the L0 depressions and rims: the surface the terrain and the human proxy draw.
+	return _height.sample_world_base(wx, wz) + _authority.height_delta(wx, wz) - _origin.get_origin_offset().y
 
 
 func _update_contacts() -> void:

@@ -131,6 +131,7 @@ private:
 	static double world_x(const Position &p_position);
 	static double world_z(const Position &p_position);
 	static Dictionary position_data(const Position &p_position);
+	double ground_height(double p_wx, double p_wz) const;
 	double random_unit();
 	Simulation classify() const;
 	bool traversable(const Vector2 &p_delta) const;

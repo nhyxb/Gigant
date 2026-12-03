@@ -165,6 +165,12 @@ double GigantGiantSimulation::world_z(const Position &p_position) {
 	return double(p_position.chunk_z) * gigant::grid::CHUNK_SIZE + p_position.z;
 }
 
+double GigantGiantSimulation::ground_height(double p_wx, double p_wz) const {
+	// Base land plus the L0 depressions and rims already written there: the same
+	// surface the Clipmap and the human footprint proxy draw.
+	return height->sample_world_base(p_wx, p_wz) + (world_core.is_null() ? 0.0 : world_core->height_delta(p_wx, p_wz));
+}
+
 Dictionary GigantGiantSimulation::position_data(const Position &p_position) {
 	Dictionary data;
 	// Canonicalize again after the conversion to GDScript's single-precision offset.
@@ -189,7 +195,7 @@ bool GigantGiantSimulation::setup(const Ref<GigantQualityProfile> &p_quality, co
 	s1_limit = p_quality->get_s1_far_lod_radius_m();
 	tier = target_tier = p_tier;
 	giant = position_from(p_chunk_x, p_chunk_z, p_offset);
-	giant.y = height->sample_world_base(world_x(giant), world_z(giant));
+	giant.y = ground_height(world_x(giant), world_z(giant));
 	random_state = uint64_t(p_seed);
 	time_to_action = 8.0 + 6.0 * random_unit();
 	return true;
@@ -313,7 +319,7 @@ void GigantGiantSimulation::advance_controlled_stop(double p_delta, bool p_locke
 			giant.x += facing.x * delta_dist;
 			giant.z += facing.y * delta_dist;
 			gigant::grid::normalize(giant.chunk_x, giant.chunk_z, giant.x, giant.z);
-			giant.y = height->sample_world_base(world_x(giant), world_z(giant));
+			giant.y = ground_height(world_x(giant), world_z(giant));
 			progress_contacts(delta_dist, p_locked);
 		} else {
 			progress_contacts(0.0, p_locked);
@@ -332,7 +338,7 @@ void GigantGiantSimulation::advance_controlled_stop(double p_delta, bool p_locke
 			giant.x += facing.x * delta_dist;
 			giant.z += facing.y * delta_dist;
 			gigant::grid::normalize(giant.chunk_x, giant.chunk_z, giant.x, giant.z);
-			giant.y = height->sample_world_base(world_x(giant), world_z(giant));
+			giant.y = ground_height(world_x(giant), world_z(giant));
 			stop_carry_traveled += delta_dist;
 		}
 		progress_contacts(0.0, p_locked);
@@ -402,19 +408,19 @@ bool GigantGiantSimulation::traversable(const Vector2 &p_delta) const {
 			if (!height->is_river_bed_or_bank(x, z) ||
 					!height->is_river_bed_or_bank(x - dx, z - dz) ||
 					!height->is_river_bed_or_bank(x + dx, z + dz) ||
-					std::abs(height->sample_world_base(x + dx, z + dz) -
-							height->sample_world_base(x - dx, z - dz)) > MAX_GRADE * (2.0 * reach)) {
+					std::abs(ground_height(x + dx, z + dz) -
+							ground_height(x - dx, z - dz)) > MAX_GRADE * (2.0 * reach)) {
 				return false;
 			}
 		}
 	}
 	const int local_samples = int(std::ceil(length / LOCAL_ROUTE_SAMPLE_M));
-	double previous = height->sample_world_base(gx, gz);
+	double previous = ground_height(gx, gz);
 	for (int i = 1; i <= local_samples; ++i) {
 		const double fraction = double(i) / local_samples;
 		const double x = gx + fraction * p_delta.x;
 		const double z = gz + fraction * p_delta.y;
-		const double next = height->sample_world_base(x, z);
+		const double next = ground_height(x, z);
 		if (std::abs(next - previous) > local_rise || -height->sample_world_river(x, z) > ford_depth) {
 			return false;
 		}
@@ -472,6 +478,8 @@ void GigantGiantSimulation::simulate(double p_delta, bool p_attack_locked) {
 	if (p_delta <= 0.0) {
 		return;
 	}
+	// A seat written under a motionless giant lowers the ground beneath its root.
+	giant.y = ground_height(world_x(giant), world_z(giant));
 	action_elapsed += p_delta;
 	const SizeProfile profile = profile_for(tier);
 	const Vector2 radial = difference(giant, player);
@@ -564,6 +572,8 @@ void GigantGiantSimulation::simulate_controlled(double p_delta, const Vector2 &p
 	if (p_delta <= 0.0) {
 		return;
 	}
+	// A seat written under a motionless giant lowers the ground beneath its root.
+	giant.y = ground_height(world_x(giant), world_z(giant));
 	action_elapsed += p_delta;
 	if (action == RISING && action_elapsed >= RISE_SECONDS) {
 		set_action(WALKING);
@@ -622,7 +632,7 @@ bool GigantGiantSimulation::advance_walk(double p_seconds, const Vector2 &p_faci
 	giant.x += delta.x;
 	giant.z += delta.y;
 	gigant::grid::normalize(giant.chunk_x, giant.chunk_z, giant.x, giant.z);
-	giant.y = height->sample_world_base(world_x(giant), world_z(giant));
+	giant.y = ground_height(world_x(giant), world_z(giant));
 	moving = true;
 	progress_contacts(distance, p_locked);
 	return true;
@@ -681,7 +691,7 @@ void GigantGiantSimulation::logical_contact(int64_t p_kind) {
 	point.x += offset.x;
 	point.z += offset.y;
 	gigant::grid::normalize(point.chunk_x, point.chunk_z, point.x, point.z);
-	point.y = height->sample_world_base(world_x(point), world_z(point));
+	point.y = ground_height(world_x(point), world_z(point));
 	// The octagonal sole is oriented down local -Z in the animation frame.
 	submit_contact(p_kind, point, p_kind == gigant::SIT_DOWN ? yaw : yaw + HALF_TURN);
 }

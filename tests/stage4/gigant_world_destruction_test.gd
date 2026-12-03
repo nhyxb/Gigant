@@ -34,6 +34,8 @@ func _run() -> void:
 	_expect(city.setup(SEED, height), "city baseline")
 	_expect(quality.load_from_file("res://data/profiles/gigant_profile_android.json"), "Android baseline")
 	_check_extended_tiers()
+	_check_depth_attenuation()
+	_check_giant_grounding()
 	_check_sound()
 	await _check_contact_scope()
 	await _check_streaming_and_destruction()
@@ -101,6 +103,63 @@ func _check_extended_tiers() -> void:
 			"800 m footprint uses one macro stamp without allocating fine chunks")
 	print("[stage4] changed tiles 400m foot=", step.terrain_chunks.size(), " 400m seat=", seat.terrain_chunks.size(),
 			" macro stamps=", core.get_stats().macro_stamps, " sparse=", core.get_stats().dirty_chunks)
+
+
+func _center_depth(core: GigantWorldCore, kind: int, token: int, tier: int, wx: float) -> float:
+	var at := _coordinate(wx, 0.0)
+	core.submit_contact(kind, token, tier, at.chunk_x, at.chunk_z, at.offset, 0.0)
+	core.drain_impacts()
+	return core.height_delta(wx, 0.0)
+
+
+func _check_depth_attenuation() -> void:
+	# ADR-20 实施约定：800 m 以内线性，其上按体型的平方根增长，12,800 m 起封顶于原 3,200 m 档的线性值。
+	var core := _authority()
+	var expected := {3: 12.4, 4: 24.8, 5: 35.07, 6: 49.6, 7: 70.14, 8: 99.2, 11: 99.2}
+	for tier: int in expected:
+		var depth := -_center_depth(core, LEFT, tier + 1, tier, -65536.0 * (tier + 1))
+		_expect(absf(depth - float(expected[tier])) < 0.02, "%.0f m foot depth is %.2f m" %
+				[50.0 * pow(2.0, tier), depth])
+	var seat := -_center_depth(core, SEAT, 90, 10, 65536.0)
+	_expect(absf(seat - 153.6) < 0.02, "51,200 m seat stops at 153.6 m, far from the centimetre limit (%.2f m)" % seat)
+	print("[stage4] attenuated depths ", expected.values(), " seat_51km=", seat)
+
+
+func _root_gap(giant: GigantGiantSimulation, core: GigantWorldCore) -> float:
+	var position: Dictionary = giant.get_state().position
+	var offset: Vector3 = position.offset
+	var wx := float(position.chunk_x) * 64.0 + offset.x
+	var wz := float(position.chunk_z) * 64.0 + offset.z
+	return offset.y - height.sample_world_base(wx, wz) - core.height_delta(wx, wz)
+
+
+func _check_giant_grounding() -> void:
+	# ADR-20：巨人高度与通行读取「基准高度 + L0 当前差分」，与地表和人类碰撞面同源。
+	for tier: int in [0, 6]:
+		var core := _authority()
+		var giant := GigantGiantSimulation.new()
+		var wx := 8192.0 + tier * 65536.0
+		var wz := -4096.0
+		var start := _coordinate(wx, wz)
+		var metres := "%.0f m" % (50.0 * pow(2.0, tier))
+		_expect(giant.setup(quality, height, city, SEED, tier, start.chunk_x, start.chunk_z, start.offset),
+				"initialize %s grounding" % metres)
+		giant.attach_world_core(core)
+		_expect(_submit(core, SEAT, 1, tier, wx, wz), "seat lands under the standing %s giant" % metres)
+		var base: float = height.sample_world_base(wx, wz)
+		_expect(base + core.height_delta(wx, wz) < base - 0.5, "the seat lowers the ground beneath the %s root" % metres)
+		giant.step_controlled(1.0 / 60.0, Vector2.ZERO)
+		var still := _root_gap(giant, core)
+		_expect(absf(still) < 0.01, "a motionless %s giant settles onto the seat crater (%.3f m)" % [metres, still])
+		var worst := 0.0
+		for _step in (240 if tier == 0 else 600):
+			giant.step_controlled(1.0 / 60.0, Vector2.DOWN)
+			worst = maxf(worst, absf(_root_gap(giant, core)))
+		var end: Dictionary = giant.get_state().position
+		var offset: Vector3 = end.offset
+		var advanced := Vector2(float(end.chunk_x) * 64.0 + offset.x, float(end.chunk_z) * 64.0 + offset.z).distance_to(Vector2(wx, wz))
+		_expect(advanced > 4.0 and worst < 0.01, "%s root keeps the current surface while walking out of the crater (worst %.3f m)" %
+				[metres, worst])
 
 
 func _check_sound() -> void:

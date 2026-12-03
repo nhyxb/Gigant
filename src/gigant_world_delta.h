@@ -38,11 +38,12 @@ struct ContactOutline {
 	double square_coverage(Point p_center, double p_size) const;
 };
 
-// Version 2, stored once per accepted contact. Horizontal offsets are centimeters
+// Version 3, stored once per accepted contact. Horizontal offsets are centimeters
 // within a 64 m chunk and bearing is in 1/65536 turns. Every contact keeps its
 // vector outline (ADR-20 §4); from 800 m the same record is also the damage stamp.
+// Version 3 attenuates the depth of the taller tiers.
 struct MacroStamp {
-	static constexpr uint32_t RULE_VERSION = 2;
+	static constexpr uint32_t RULE_VERSION = 3;
 	uint64_t id;
 	ChunkCoord chunk;
 	uint16_t offset_x_cm, offset_z_cm, bearing;
@@ -61,6 +62,15 @@ struct MacroStamp {
 };
 
 class WorldCore;
+
+/// Depression depth follows the linear stage 4 values up to this scale (800 m).
+constexpr double DEPTH_LINEAR_SCALE = 16.0;
+/// Depth of the taller tiers grows with the square root of the scale and stops at
+/// the former linear depth of 3,200 m, well inside the signed centimetre range.
+constexpr double DEPTH_CAP_SCALE = 64.0;
+
+/// Depth in metres of a foot or seat contact by a giant of the given height.
+double contact_depth(double p_height, bool p_sitting);
 
 /// Index cell of a chunk for cells `size` chunks wide (floored division).
 inline int64_t coarse_cell(int64_t chunk, int64_t size) {

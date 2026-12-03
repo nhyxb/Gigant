@@ -88,9 +88,16 @@ double MacroStamp::index_radius() const {
 	return std::max(outline_radius(), std::max(width, length) * 0.60) + 33.0;
 }
 
+double contact_depth(double p_height, bool p_sitting) {
+	const double scale = p_height / 50.0;
+	const double effective = scale <= DEPTH_LINEAR_SCALE ? scale :
+			std::min(std::sqrt(DEPTH_LINEAR_SCALE * scale), DEPTH_CAP_SCALE);
+	return (p_sitting ? 2.4 : 1.55) * effective;
+}
+
 int16_t MacroStamp::height_cm(double wx, double wz) const {
 	return MemoryDeltaStore::height_profile_cm(wx - x(), wz - z(), width * 0.60,
-			length * 0.60, cos_yaw, sin_yaw, (kind == 2 ? 2.4 : 1.55) * height / 50.0);
+			length * 0.60, cos_yaw, sin_yaw, contact_depth(height, kind == 2));
 }
 
 int16_t MemoryDeltaStore::height_profile_cm(double dx, double dz, double a, double b,

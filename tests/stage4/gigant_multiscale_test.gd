@@ -180,7 +180,7 @@ func _check_macro_stamp(sandbox: Sandbox, building: Dictionary) -> void:
 	var footprint_blocks := float(profile.seat_length_m) * float(profile.seat_width_m) / (64.0 * 64.0)
 	_expect(status.dirty_chunks == 0 and status.macro_stamps == 1 and status.macro_index_entries <= 4 and
 			footprint_blocks > 10000, "one indexed stamp for a contact spanning tens of thousands of chunks")
-	_expect(is_equal_approx(core.height_delta(wx, wz), -327.68), "center reaches the shared quantized height limit without overflow")
+	_expect(is_equal_approx(core.height_delta(wx, wz), -153.6), "51,200 m seat stops at the capped depth, far from the centimetre limit")
 	_expect(core.is_destroyed(building.chunk_x, building.chunk_z, building.id), "seeded building dies under the same stamp")
 	var colored := false
 	var painted_city := false

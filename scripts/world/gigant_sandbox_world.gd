@@ -210,8 +210,9 @@ func update_view(actor: Node3D, camera: Camera3D, view_transform: Transform3D, g
 	_update_macro_view(visual_height, camera_position, view, camera.far, delta)
 	stream.set_center_global(center["chunk_x"], center["chunk_z"], center["offset"])
 	var lod_height := visual_height if giant_observer and giant_height_m < PALETTE_HEIGHT_M else 0.0
-	var pullback := Vector2(focus.x - camera_position.x, focus.z - camera_position.z).length()
-	city_renderer.update_camera_global(view["chunk_x"], view["chunk_z"], view["offset"], lod_height, pullback)
+	var focus_offset := Vector2(focus.x - camera_position.x, focus.z - camera_position.z)
+	city_renderer.update_camera_global(view["chunk_x"], view["chunk_z"], view["offset"], lod_height,
+			focus_offset.length(), focus_offset)
 	_update_footprints(camera, view_transform)
 	var effect_origin: Vector3 = origin.get_origin_offset()
 	effects.set_origin(origin.get_origin_chunk_x(), origin.get_origin_chunk_z(), effect_origin)
@@ -334,8 +335,8 @@ func set_city_view(giant_height_m: float) -> void:
 		_city_detail = detail
 		_prefetch_detail = detail
 		stream.set_city_detail(detail)
-	# At 400 m a ring of LOD2 palette buildings surrounds the giant; at 800 m and
-	# above single buildings give way to the block proxies.
+	# At 400 m a smaller ring keeps single buildings around the giant.
+	# Legacy catalog entries use palette LOD2 in this ring.
 	var palette := _is_palette_height(giant_height_m)
 	if palette != _palette_ring:
 		_palette_ring = palette

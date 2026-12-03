@@ -54,11 +54,14 @@ func _capture_giant() -> void:
 	# Keep the actor in the same region for the restoration capture.
 	for tier in [1, 2, 3]:
 		await _change_tier(sandbox, 1, tier)
-	await _wait(func() -> bool: return _ring_settled(world, S0), 600, "400 m palette load")
-	await _shot("04-400m-first-person")
-	var palette: Dictionary = world.city_renderer.get_stats()
-	_expect(palette.s0_lod2 > 0 and palette.s0_lod0 == 0 and palette.s0_lod1 == 0 and palette.s0_far == 0,
-			"400 m uses the LOD2 pool")
+		await _wait(func() -> bool: return _ring_settled(world, S0), 600, "settle near city")
+		await _shot("04-%dm-first-person" % (50 << tier))
+	var city: Dictionary = world.city_renderer.get_stats()
+	if world.catalog_report.kenney_ids.size() == world.catalog_report.archetype_count:
+		_expect(city.s0_lod0 + city.s0_lod1 > 0 and city.s0_lod2 == 0,
+				"400 m retains the real Kenney meshes")
+	elif world.catalog_report.kenney_ids.is_empty():
+		_expect(city.s0_buildings == city.s0_lod2, "400 m fallback still uses palette LOD2")
 	home = _find_building(sandbox, false)
 	if not home.is_empty():
 		await _impact_closeup(home, 3, "05-400m-impact", 180.0)

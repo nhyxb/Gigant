@@ -57,6 +57,8 @@ public:
 	/// 配置 LOD 切换阈值与阴影投射策略（带 12 m 滞后环防抖）。
 	void configure_lod_distances(double p_lod0_m, double p_lod1_m, double p_lod2_m,
 			bool p_lod1_cast_shadow);
+	void configure_kenney_lod(double p_shadow_m, double p_model_m, int64_t p_triangle_budget,
+			int32_t p_shadow_passes);
 	void set_palette_only(bool p_enabled);
 
 	/// 注册建筑原型（LOD0 必填，LOD1/LOD2 可为空；内部创建对应 GigantMultiMeshPool）。
@@ -87,7 +89,8 @@ public:
 
 	/// 相机移动更新 S0 动态 LOD（移动 >= 16 m 触发增量重评）。
 	int64_t update_camera_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset,
-			double p_giant_height_m = 0.0, double p_pullback_m = 0.0);
+			double p_giant_height_m = 0.0, double p_pullback_m = 0.0,
+			const Vector2 &p_focus_offset_xz = Vector2());
 
 	/// Trim a follow camera's local-space offset against nearby streamed bounds.
 	Vector3 clip_camera_local(const Vector3 &p_anchor, const Vector3 &p_camera, double p_clearance) const;
@@ -144,6 +147,7 @@ private:
 		Vector3 natural_size = Vector3(10.0f, 10.0f, 10.0f);
 		Color proxy_color = Color(0.8f, 0.8f, 0.8f, 1.0f);
 		int64_t pool_ids[3] = { -1, -1, -1 }; // LOD0, LOD1, LOD2
+		int32_t kenney_triangles = 0;
 		Ref<Mesh> standard_lod2;
 		Ref<Mesh> palette_lod2;
 	};
@@ -204,6 +208,10 @@ private:
 	bool lod1_cast_shadow = true;
 	bool palette_only = false;
 	double foundation_depth_m = 5.0;
+	double kenney_shadow_m = 0.0;
+	double kenney_model_m = 0.0;
+	int64_t kenney_triangle_budget = 0;
+	int32_t kenney_shadow_passes = 0;
 
 	// 相机与浮动原点全局状态（ADR-08 / ADR-10）
 	double cam_gx = 0.0;
@@ -212,6 +220,10 @@ private:
 	double last_lod_eval_gx = 0.0;
 	double last_lod_eval_gy = 0.0;
 	double last_lod_eval_gz = 0.0;
+	double focus_gx = 0.0;
+	double focus_gz = 0.0;
+	double last_lod_focus_gx = 0.0;
+	double last_lod_focus_gz = 0.0;
 	double lod1_extension_m = 0.0;
 	double lod2_extension_m = 0.0;
 	double last_lod2_extension_m = 0.0;
@@ -255,9 +267,11 @@ private:
 	int32_t _select_archetype(int64_t p_category, int64_t p_floors, uint64_t p_building_id) const;
 	int32_t _choose_lod_tier(const Archetype &p_arch, double p_dist, int32_t p_current_tier) const;
 	int64_t _pool_for_tier(const Archetype &p_arch, int32_t p_tier) const;
+	bool _switch_lod_tier(BuildingRecord &p_rec, int32_t p_tier);
 	Transform3D _make_building_transform(const BuildingRecord &p_rec, int32_t p_tier) const;
 	void _sync_pool_visibility(int64_t p_pool_id);
 	double _distance_to_camera(const BuildingRecord &p_rec) const;
+	double _distance_to_focus(const BuildingRecord &p_rec) const;
 	void _add_bridge_refs(int64_t p_chunk_x, int64_t p_chunk_z, const Dictionary &p_city, bool p_is_s0);
 	void _release_bridge_refs(int64_t p_chunk_x, int64_t p_chunk_z, bool p_is_s0);
 	bool _remove_building(int64_t p_building_id);

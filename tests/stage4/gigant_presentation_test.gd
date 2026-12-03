@@ -276,14 +276,19 @@ func _check_giant_presentation() -> void:
 	_expect(int(far.visible_footprints) == 0 and int(far.pixel_culled) > int(near.pixel_culled),
 			"a footprint below the pixel threshold is culled")
 
-	# 400 m: the near ring keeps LOD2 palette buildings and never falls back to blocks.
+	# The smaller 400 m ring still streams single buildings around the giant.
 	for tier in [1, 2, 3]:
 		await _change_tier(sandbox, 1, tier)
-	await _wait(func() -> bool: return _stream_settled(world) and int(world.city_renderer.get_stats().s0_lod2) > 0, 900,
-			"palette buildings stream in at 400 m")
+	await _wait(func() -> bool: return (_stream_settled(world) and world._prefetched_city.is_empty() and
+			int(world.city_renderer.get_stats().s0_buildings) > 0), 900,
+			"single buildings stream in at 400 m")
 	var render: Dictionary = world.city_renderer.get_stats()
-	_expect(int(render.s0_lod2) > 0 and int(render.s0_far) == 0 and int(render.s0_lod0) == 0 and int(render.s0_lod1) == 0,
-			"400 m near ring is LOD2 only (lod2=%d far=%d)" % [int(render.s0_lod2), int(render.s0_far)])
+	if world.catalog_report.kenney_ids.size() == world.catalog_report.archetype_count:
+		_expect(render.s0_lod0 + render.s0_lod1 > 0 and render.s0_far > 0 and render.s0_lod2 == 0,
+				"400 m retains Kenney buildings with a shared S0Far outer band (%d/%d/%d/%d)" %
+				[render.s0_lod0, render.s0_lod1, render.s0_lod2, render.s0_far])
+	elif world.catalog_report.kenney_ids.is_empty():
+		_expect(render.s0_buildings == render.s0_lod2, "400 m fallback still uses palette LOD2")
 	_expect(is_equal_approx(float(world.stream.get_ring_stats(S0).radius_m), world.profile.get_palette_ring_radius_m()),
 			"the palette ring uses the profile radius")
 	_expect(int(render.ruin_capacity_overflows) == 0, "ruin pools absorb the restored ruins")

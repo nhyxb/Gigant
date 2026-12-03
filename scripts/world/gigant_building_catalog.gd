@@ -287,6 +287,11 @@ static func load_and_register(
 
 	var kenney_materials := {}
 	if prefer_kenney and not force_whitebox:
+		# Reserve part of the frame for terrain, characters, proxies, and effects.
+		if is_mobile:
+			renderer.configure_kenney_lod(52.0, 400.0, 155000, 2)
+		else:
+			renderer.configure_kenney_lod(52.0, 850.0, 1000000, 4)
 		for kit: String in KENNEY_FOUNDATION_UV:
 			var texture := _load_texture(KENNEY_ROOT.path_join(kit).path_join("Textures/colormap.png"))
 			if texture == null:
@@ -300,6 +305,8 @@ static func load_and_register(
 
 	var kenney_ids := PackedStringArray()
 	var arch_cap := 512 if is_mobile else 1024
+	# The whole detail budget must fit even if a district repeats the cheapest model.
+	var kenney_arch_cap := arch_cap if is_mobile else 1536
 	var lod0_count := 0
 	var lod1_count := 0
 	var lod2_count := 0
@@ -325,15 +332,11 @@ static func load_and_register(
 					kenney_materials[kit], null, nat_size, KENNEY_FOUNDATION_UV[kit])
 			lod0_mesh = res.get("mesh", null)
 			if lod0_mesh != null:
-				# Keep the intact façade at both close ranges. Generic index reduction drops
-				# coplanar wall panels from these atlas meshes. Separate refs keep LOD1 shadow-free.
-				lod1_mesh = lod0_mesh.duplicate() as ArrayMesh
-				var lod2_mat: StandardMaterial3D = shared_palette_mat if use_external else shared_whitebox_mat
-				lod2_mesh = _build_styled_japanese_lod2(bid, nat_size, lod2_mat)
+				# Both batches share the original geometry and atlas. Shadow casting is per batch.
+				lod1_mesh = lod0_mesh
 				kenney_ids.append(bid)
 				lod0_count += 1
 				lod1_count += 1
-				styled_lod2_count += 1
 				aabb_samples[bid] = {
 					"natural_size": nat_size,
 					"aabb": lod0_mesh.get_aabb(),
@@ -419,7 +422,7 @@ static func load_and_register(
 				lod0_mesh,
 				lod1_mesh,
 				lod2_mesh,
-				arch_cap,
+				kenney_arch_cap if lod0_mesh == lod1_mesh else arch_cap,
 				palette_lod2)
 		loaded_ids.append(bid)
 

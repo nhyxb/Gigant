@@ -3,6 +3,7 @@
 #include "gigant_city.h"
 #include "gigant_grid.h"
 
+#include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/geometry_instance3d.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/error_macros.hpp>
@@ -28,6 +29,10 @@ int64_t block_coord(int64_t chunk) {
 
 constexpr double LOD_HYSTERESIS_M = 12.0;
 constexpr double LOD_EVAL_MOVE_M = 16.0;
+
+double lod_band(int32_t p_tier, int32_t p_boundary) {
+	return p_tier < 0 ? 0.0 : (p_tier <= p_boundary ? LOD_HYSTERESIS_M : -LOD_HYSTERESIS_M);
+}
 
 uint64_t splitmix64(uint64_t p_x) {
 	p_x += 0x9E3779B97F4A7C15ULL;
@@ -57,14 +62,25 @@ void GigantCityRenderer::configure_lod_distances(double p_lod0_m, double p_lod1_
 	lod2_m = p_lod2_m;
 	lod1_cast_shadow = p_lod1_cast_shadow;
 	if (shadow_changed) {
-		for (PoolEntry &pe : pools) {
-			if (pe.arch_id >= 0 && pe.lod_tier == LOD_1 && pe.node != nullptr) {
-				pe.node->set_cast_shadows_setting(lod1_cast_shadow
+		for (const Archetype &arch : archetypes) {
+			if (arch.kenney_triangles == 0 && arch.pool_ids[LOD_1] >= 0) {
+				pools[(size_t)arch.pool_ids[LOD_1]].node->set_cast_shadows_setting(lod1_cast_shadow
 						? GeometryInstance3D::SHADOW_CASTING_SETTING_ON
 						: GeometryInstance3D::SHADOW_CASTING_SETTING_OFF);
 			}
 		}
 	}
+	lod_eval_valid = false;
+}
+
+void GigantCityRenderer::configure_kenney_lod(double p_shadow_m, double p_model_m,
+		int64_t p_triangle_budget, int32_t p_shadow_passes) {
+	ERR_FAIL_COND_MSG(p_shadow_m <= LOD_HYSTERESIS_M || p_model_m <= p_shadow_m + 2.0 * LOD_HYSTERESIS_M ||
+			p_triangle_budget <= 0 || p_shadow_passes < 0, "GigantCityRenderer: invalid Kenney LOD limits");
+	kenney_shadow_m = p_shadow_m;
+	kenney_model_m = p_model_m;
+	kenney_triangle_budget = p_triangle_budget;
+	kenney_shadow_passes = p_shadow_passes;
 	lod_eval_valid = false;
 }
 
@@ -151,9 +167,16 @@ bool GigantCityRenderer::register_archetype(int64_t p_arch_id, int64_t p_zone_ma
 	if (arch.pool_ids[0] < 0) {
 		return false;
 	}
-	if (p_lod1.is_valid() && p_lod1 != p_lod0 && p_lod1 != p_lod2) {
+	if (p_lod1 == p_lod0 && p_lod2.is_null() && kenney_triangle_budget > 0) {
+		// The catalog supplies one indexed triangle surface for each Kenney model.
+		const Ref<ArrayMesh> mesh = p_lod0;
+		if (mesh.is_valid() && mesh->get_surface_count() == 1) {
+			arch.kenney_triangles = mesh->surface_get_array_index_len(0) / 3;
+		}
+	}
+	if (p_lod1.is_valid() && p_lod1 != p_lod2 && (p_lod1 != p_lod0 || arch.kenney_triangles > 0)) {
 		arch.pool_ids[1] = _create_pool_entry(prefix + String("_LOD1"), (int32_t)p_arch_id, LOD_1,
-				p_lod1, Ref<Material>(), p_pool_capacity, false, lod1_cast_shadow);
+				p_lod1, Ref<Material>(), p_pool_capacity, false, arch.kenney_triangles == 0 && lod1_cast_shadow);
 	}
 	if (p_lod2.is_valid() && p_lod2 != p_lod0) {
 		arch.standard_lod2 = p_lod2;
@@ -242,22 +265,16 @@ int32_t GigantCityRenderer::_choose_lod_tier(const Archetype &p_arch, double p_d
 	if (palette_only && p_arch.pool_ids[2] >= 0) {
 		return LOD_2;
 	}
-	const auto band = [p_current_tier](int32_t p_boundary) {
-		if (p_current_tier < 0) {
-			return 0.0;
-		}
-		return p_current_tier <= p_boundary ? LOD_HYSTERESIS_M : -LOD_HYSTERESIS_M;
-	};
-	if (p_dist <= lod0_m + band(LOD_0)) {
+	if (p_dist <= lod0_m + lod_band(p_current_tier, LOD_0)) {
 		return LOD_0;
 	}
-	if (p_dist <= lod1_m + lod1_extension_m + band(LOD_1)) {
+	if (p_dist <= lod1_m + lod1_extension_m + lod_band(p_current_tier, LOD_1)) {
 		if (p_arch.pool_ids[1] >= 0) {
 			return LOD_1;
 		}
 		return p_arch.pool_ids[2] >= 0 ? LOD_2 : LOD_0;
 	}
-	if (p_dist <= lod2_m + lod2_extension_m + band(LOD_2) && p_arch.pool_ids[2] >= 0) {
+	if (p_dist <= lod2_m + lod2_extension_m + lod_band(p_current_tier, LOD_2) && p_arch.pool_ids[2] >= 0) {
 		return LOD_2;
 	}
 	if (s0_far_pool_id >= 0) {
@@ -791,7 +808,9 @@ void GigantCityRenderer::on_s0_chunk_loaded(int64_t p_chunk_x, int64_t p_chunk_z
 		probe.world_x = wx;
 		probe.world_z = wz;
 		probe.placed_y = placed_y;
-		int32_t tier = _choose_lod_tier(arch, _distance_to_camera(probe), -1);
+		// Kenney instances enter through the proxy pool so chunk commits cannot exceed
+		// the detailed mesh budget before the next view update ranks them by distance.
+		int32_t tier = arch.kenney_triangles > 0 ? LOD_S0_FAR : _choose_lod_tier(arch, _distance_to_camera(probe), -1);
 		int64_t pid = _pool_for_tier(arch, tier);
 		if (pid >= 0 && pools[(size_t)pid].pool->get_active_count() >= pools[(size_t)pid].pool->get_capacity()) {
 			if (s0_far_pool_id >= 0 && pools[(size_t)s0_far_pool_id].pool->get_active_count()
@@ -853,6 +872,9 @@ void GigantCityRenderer::on_s0_chunk_loaded(int64_t p_chunk_x, int64_t p_chunk_z
 			building_map[bid] = rec;
 			owned_ids.push_back(bid);
 			_sync_pool_visibility(pid);
+			if (arch.kenney_triangles > 0 && _distance_to_focus(rec) <= kenney_model_m + LOD_HYSTERESIS_M) {
+				lod_eval_valid = false;
+			}
 		}
 	}
 	s0_chunk_buildings[ckey] = std::move(owned_ids);
@@ -881,15 +903,7 @@ void GigantCityRenderer::on_s0_chunk_unloaded(int64_t p_chunk_x, int64_t p_chunk
 					_sync_pool_visibility(pool_id);
 				}
 			}
-			auto bit = building_map.find(bid);
-			if (bit != building_map.end()) {
-				const int64_t pid = bit->second.pool_id;
-				if (pid >= 0 && pid < (int64_t)pools.size()) {
-					pools[(size_t)pid].pool->remove_instance(bid);
-					_sync_pool_visibility(pid);
-				}
-				building_map.erase(bit);
-			}
+			_remove_building(bid);
 		}
 		s0_chunk_buildings.erase(it);
 	}
@@ -1001,7 +1015,7 @@ void GigantCityRenderer::on_s1_chunk_unloaded(int64_t p_chunk_x, int64_t p_chunk
 }
 
 int64_t GigantCityRenderer::update_camera_global(int64_t p_chunk_x, int64_t p_chunk_z,
-		const Vector3 &p_offset, double p_giant_height_m, double p_pullback_m) {
+		const Vector3 &p_offset, double p_giant_height_m, double p_pullback_m, const Vector2 &p_focus_offset_xz) {
 	int64_t cx = p_chunk_x;
 	int64_t cz = p_chunk_z;
 	double ox = (double)p_offset.x;
@@ -1010,8 +1024,10 @@ int64_t GigantCityRenderer::update_camera_global(int64_t p_chunk_x, int64_t p_ch
 	cam_gx = (double)cx * (double)CHUNK_M + ox;
 	cam_gz = (double)cz * (double)CHUNK_M + oz;
 	cam_gy = (double)p_offset.y;
+	focus_gx = cam_gx + (double)p_focus_offset_xz.x;
+	focus_gz = cam_gz + (double)p_focus_offset_xz.y;
 	const double blend = std::clamp((p_giant_height_m - 50.0) / 50.0, 0.0, 1.0);
-	// Only the inexpensive mid-range meshes gain the full pullback allowance.
+	// Legacy archetypes still use the camera slant range with a bounded allowance.
 	lod1_extension_m = blend * std::min(p_pullback_m * 0.12, 12.0);
 	lod2_extension_m = blend * std::min(p_giant_height_m * 0.95 + p_pullback_m * 0.45, 190.0);
 
@@ -1019,7 +1035,10 @@ int64_t GigantCityRenderer::update_camera_global(int64_t p_chunk_x, int64_t p_ch
 		const double dx = cam_gx - last_lod_eval_gx;
 		const double dy = cam_gy - last_lod_eval_gy;
 		const double dz = cam_gz - last_lod_eval_gz;
+		const double focus_dx = focus_gx - last_lod_focus_gx;
+		const double focus_dz = focus_gz - last_lod_focus_gz;
 		if (dx * dx + dy * dy + dz * dz < LOD_EVAL_MOVE_M * LOD_EVAL_MOVE_M &&
+				focus_dx * focus_dx + focus_dz * focus_dz < LOD_EVAL_MOVE_M * LOD_EVAL_MOVE_M &&
 				std::abs(lod2_extension_m - last_lod2_extension_m) < LOD_HYSTERESIS_M * 0.5) {
 			return 0;
 		}
@@ -1027,45 +1046,95 @@ int64_t GigantCityRenderer::update_camera_global(int64_t p_chunk_x, int64_t p_ch
 	last_lod_eval_gx = cam_gx;
 	last_lod_eval_gy = cam_gy;
 	last_lod_eval_gz = cam_gz;
+	last_lod_focus_gx = focus_gx;
+	last_lod_focus_gz = focus_gz;
 	last_lod2_extension_m = lod2_extension_m;
 	lod_eval_valid = true;
 
 	int64_t switched = 0;
+	struct KenneyCandidate {
+		BuildingRecord *building;
+		double distance;
+		int32_t tier = LOD_S0_FAR;
+	};
+	std::vector<KenneyCandidate> candidates;
 	for (auto &kv : building_map) {
 		BuildingRecord &rec = kv.second;
-		const double dist = _distance_to_camera(rec);
 		const Archetype &arch = archetypes[(size_t)rec.arch_idx];
-		const int32_t new_tier = _choose_lod_tier(arch, dist, rec.lod_tier);
-		if (new_tier == rec.lod_tier) {
-			continue;
+		if (arch.kenney_triangles == 0) {
+			const int32_t tier = _choose_lod_tier(arch, _distance_to_camera(rec), rec.lod_tier);
+			switched += _switch_lod_tier(rec, tier);
+		} else {
+			const double distance = _distance_to_focus(rec);
+			const double model_exit_margin = rec.lod_tier <= LOD_1 ? LOD_HYSTERESIS_M : 0.0;
+			if (distance <= kenney_model_m + model_exit_margin) {
+				candidates.push_back({ &rec, distance });
+			} else {
+				switched += _switch_lod_tier(rec, LOD_S0_FAR);
+			}
 		}
-		const int64_t new_pid = _pool_for_tier(arch, new_tier);
-		if (new_pid < 0 || new_pid == rec.pool_id) {
-			continue;
+	}
+
+	std::sort(candidates.begin(), candidates.end(), [](const KenneyCandidate &a, const KenneyCandidate &b) {
+		if (a.distance != b.distance) {
+			return a.distance < b.distance;
 		}
-		PoolEntry &new_pe = pools[(size_t)new_pid];
-		if (new_pe.pool->get_active_count() >= new_pe.pool->get_capacity()) {
-			capacity_overflows += 1;
-			continue;
+		return a.building->building_id < b.building->building_id;
+	});
+	int64_t remaining = kenney_triangle_budget;
+	for (KenneyCandidate &candidate : candidates) {
+		const BuildingRecord &rec = *candidate.building;
+		const int64_t triangles = archetypes[(size_t)rec.arch_idx].kenney_triangles;
+		if (remaining < triangles) {
+			// Keep a contiguous detailed area, including in dense city centers.
+			break;
 		}
-		const Transform3D new_xform = _make_building_transform(rec, new_tier);
-		const bool inserted = new_pe.use_colors
-				? new_pe.pool->add_instance_colored(rec.building_id, new_xform, rec.far_color)
-				: new_pe.pool->add_instance(rec.building_id, new_xform);
-		if (!inserted) {
-			continue;
+		const int64_t shadow_cost = triangles * kenney_shadow_passes;
+		const double shadow_exit_margin = rec.lod_tier == LOD_0 ? LOD_HYSTERESIS_M : 0.0;
+		const bool casts_shadow = candidate.distance <= kenney_shadow_m + shadow_exit_margin &&
+				remaining >= triangles + shadow_cost;
+		candidate.tier = casts_shadow ? LOD_0 : LOD_1;
+		remaining -= triangles + (casts_shadow ? shadow_cost : 0);
+	}
+	// Free slots before moving new buildings in, furthest demotions first.
+	for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
+		if (it->tier > it->building->lod_tier) {
+			switched += _switch_lod_tier(*it->building, it->tier);
 		}
-		if (rec.pool_id >= 0 && rec.pool_id < (int64_t)pools.size()) {
-			pools[(size_t)rec.pool_id].pool->remove_instance(rec.building_id);
-			_sync_pool_visibility(rec.pool_id);
-		}
-		rec.lod_tier = new_tier;
-		rec.pool_id = new_pid;
-		_sync_pool_visibility(new_pid);
-		switched += 1;
-		lod_switches += 1;
+	}
+	for (const KenneyCandidate &candidate : candidates) {
+		switched += _switch_lod_tier(*candidate.building, candidate.tier);
 	}
 	return switched;
+}
+
+bool GigantCityRenderer::_switch_lod_tier(BuildingRecord &p_rec, int32_t p_tier) {
+	if (p_tier == p_rec.lod_tier) {
+		return false;
+	}
+	const int64_t pool_id = _pool_for_tier(archetypes[(size_t)p_rec.arch_idx], p_tier);
+	if (pool_id < 0 || pool_id == p_rec.pool_id) {
+		return false;
+	}
+	PoolEntry &next = pools[(size_t)pool_id];
+	if (next.pool->get_active_count() >= next.pool->get_capacity()) {
+		capacity_overflows += 1;
+		return false;
+	}
+	const Transform3D xf = _make_building_transform(p_rec, p_tier);
+	const bool inserted = next.use_colors
+			? next.pool->add_instance_colored(p_rec.building_id, xf, p_rec.far_color)
+			: next.pool->add_instance(p_rec.building_id, xf);
+	if (!inserted) {
+		return false;
+	}
+	pools[(size_t)p_rec.pool_id].pool->remove_instance(p_rec.building_id);
+	_sync_pool_visibility(p_rec.pool_id);
+	p_rec.lod_tier = p_tier;
+	p_rec.pool_id = pool_id;
+	_sync_pool_visibility(pool_id);
+	lod_switches += 1;
+	return true;
 }
 
 double GigantCityRenderer::_distance_to_camera(const BuildingRecord &p_rec) const {
@@ -1075,6 +1144,12 @@ double GigantCityRenderer::_distance_to_camera(const BuildingRecord &p_rec) cons
 	const double dz = p_rec.world_z - cam_gz;
 	const double dy = cam_gy - p_rec.placed_y;
 	return std::sqrt(dx * dx + dz * dz + dy * dy);
+}
+
+double GigantCityRenderer::_distance_to_focus(const BuildingRecord &p_rec) const {
+	const double dx = p_rec.world_x - focus_gx;
+	const double dz = p_rec.world_z - focus_gz;
+	return std::sqrt(dx * dx + dz * dz);
 }
 
 Dictionary GigantCityRenderer::on_origin_shifted(const Vector3 &p_offset) {
@@ -1155,7 +1230,11 @@ bool GigantCityRenderer::_remove_building(int64_t p_building_id) {
 	if (it == building_map.end()) {
 		return false;
 	}
-	const int64_t pid = it->second.pool_id;
+	const BuildingRecord &rec = it->second;
+	if (rec.lod_tier <= LOD_1 && archetypes[(size_t)rec.arch_idx].kenney_triangles > 0) {
+		lod_eval_valid = false;
+	}
+	const int64_t pid = rec.pool_id;
 	bool removed = false;
 	if (pid >= 0 && pid < (int64_t)pools.size()) {
 		removed = pools[(size_t)pid].pool->remove_instance(p_building_id);
@@ -1280,6 +1359,7 @@ void GigantCityRenderer::clear_instances() {
 	bridge_map.clear();
 	s0_chunk_bridges.clear();
 	s1_chunk_bridges.clear();
+	lod_eval_valid = false;
 }
 
 void GigantCityRenderer::_bind_methods() {
@@ -1289,6 +1369,8 @@ void GigantCityRenderer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("configure_lod_distances", "lod0_m", "lod1_m", "lod2_m",
 					"lod1_cast_shadow"),
 			&GigantCityRenderer::configure_lod_distances);
+	ClassDB::bind_method(D_METHOD("configure_kenney_lod", "shadow_m", "model_m", "triangle_budget", "shadow_passes"),
+			&GigantCityRenderer::configure_kenney_lod);
 	ClassDB::bind_method(D_METHOD("set_foundation_depth_m", "depth_m"),
 			&GigantCityRenderer::set_foundation_depth_m);
 	ClassDB::bind_method(D_METHOD("setup_ruin_pools", "meshes", "material", "capacity"),
@@ -1308,8 +1390,9 @@ void GigantCityRenderer::_bind_methods() {
 			&GigantCityRenderer::on_s1_chunk_loaded);
 	ClassDB::bind_method(D_METHOD("on_s1_chunk_unloaded", "chunk_x", "chunk_z"),
 			&GigantCityRenderer::on_s1_chunk_unloaded);
-	ClassDB::bind_method(D_METHOD("update_camera_global", "chunk_x", "chunk_z", "offset", "giant_height_m", "pullback_m"),
-			&GigantCityRenderer::update_camera_global, DEFVAL(0.0), DEFVAL(0.0));
+	ClassDB::bind_method(D_METHOD("update_camera_global", "chunk_x", "chunk_z", "offset", "giant_height_m", "pullback_m",
+					"focus_offset_xz"),
+			&GigantCityRenderer::update_camera_global, DEFVAL(0.0), DEFVAL(0.0), DEFVAL(Vector2()));
 	ClassDB::bind_method(D_METHOD("clip_camera_local", "anchor", "camera", "clearance"),
 			&GigantCityRenderer::clip_camera_local);
 	ClassDB::bind_method(D_METHOD("on_origin_shifted", "offset"),

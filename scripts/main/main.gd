@@ -122,7 +122,7 @@ func choose_role(next_role: int) -> bool:
 		Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
 	if _role == Role.HUMAN:
 		_pitch = 0.28
-		hud.update_human(false)
+		hud.update_human(simulation.get_state(), false)
 	else:
 		simulation.step_controlled(0.0, Vector2.ZERO)
 	return true
@@ -254,7 +254,7 @@ func _physics_process(delta: float) -> void:
 			audio.append_array(world.authority.advance_sound(0.0))
 			if not audio.is_empty():
 				sound_triggers_ready.emit(audio)
-		hud.update_human(third_person)
+		hud.update_human(state, third_person)
 	else:
 		hud.update_giant(state, giant_third_person)
 	var controlled_origin := human.global_position if _role == Role.HUMAN else giant.global_position
@@ -324,14 +324,17 @@ func _apply_action(action: StringName) -> void:
 		else:
 			giant_third_person = not giant_third_person
 			_camera_eye_y = NAN
-	elif _role == Role.GIANT:
-		match action:
-			&"down":
-				if simulation.request_tier_step(-1):
-					world.prepare_tier_view(simulation.get_state()["target_height_m"])
-			&"up":
-				simulation.request_tier_step(1)
-			&"sit":
+		return
+	# ADR-22: 人类观察者同样按相邻档调节巨人身高，L1 的原子切档路径不变。
+	match action:
+		&"down":
+			if simulation.request_tier_step(-1) and _role == Role.GIANT:
+				# Only the giant identity re-declares the city view it is about to inhabit.
+				world.prepare_tier_view(simulation.get_state()["target_height_m"])
+		&"up":
+			simulation.request_tier_step(1)
+		&"sit":
+			if _role == Role.GIANT:
 				simulation.request_sit_toggle()
 
 

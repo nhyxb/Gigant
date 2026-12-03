@@ -161,10 +161,12 @@ func enter_round(role: int) -> void:
 	_hud.show()
 	_action_row.visible = touch_controls
 	_touch_buttons[&"camera"].visible = true
-	for action in [&"down", &"sit", &"up"]:
-		_touch_buttons[action].visible = role == 2
+	# ADR-22: 人类观察者也逐档调节巨人身高；坐下 / 起身仍只属于巨人身份。
+	_touch_buttons[&"down"].visible = true
+	_touch_buttons[&"up"].visible = true
+	_touch_buttons[&"sit"].visible = role == 2
 	if role == 1:
-		_hint.text = "左侧移动 · 右侧拖动" if touch_controls else "WASD 移动 · V 切换视角 · Esc 释放鼠标"
+		_hint.text = "左侧移动 · 右侧拖动 · 右下角调节巨人身高" if touch_controls else "WASD 移动 · V 切换视角 · Q / E 调节巨人身高 · Esc 释放鼠标"
 	else:
 		_hint.text = "左侧移动 · 右侧拖动" if touch_controls else "WASD 移动 · V 切换视角 · Q / E 切档 · 空格 坐下 / 起身 · Esc 释放鼠标"
 
@@ -192,8 +194,15 @@ func show_joystick(active: bool, anchor: Vector2, direction: Vector2) -> void:
 		_knob.position = (_joystick.size - _knob.size) * 0.5 + Vector2(direction.x, -direction.y) * 26.0
 
 
-func update_human(third_person: bool) -> void:
-	_readout.text = "人类  ·  1.8 m  /  %s" % ("第三人称" if third_person else "第一人称")
+func update_human(state: Dictionary, third_person: bool) -> void:
+	var tier := int(state["tier"])
+	var changing := bool(state["attack_locked"])
+	_readout.text = "人类  ·  1.8 m  /  %s  ·  巨人 %d m" % [
+			"第三人称" if third_person else "第一人称", int(state["height_m"])]
+	if changing:
+		_readout.text += "  →  %d m" % int(state["target_height_m"])
+	_touch_buttons[&"down"].disabled = changing or tier == 0
+	_touch_buttons[&"up"].disabled = changing or not bool(state["can_increase_tier"])
 
 
 func update_giant(state: Dictionary, third_person: bool) -> void:

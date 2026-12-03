@@ -11,6 +11,7 @@ const GbaWalkStop = preload("res://scripts/characters/gigant_gba_walk_stop.gd")
 const BODY_FORWARD := Vector3.BACK
 const SOLE_FRAME := Basis(Vector3.LEFT, Vector3.UP, Vector3.FORWARD)
 const CONTACT_LAYER := 2
+const FIRST_PERSON_HIDDEN_LAYER := 20
 const GAIT_START_BLEND_RATE := 5.0  # Fully blended before the first swing at 50 m.
 const GAIT_STOP_BLEND_RATE := 3.5
 const GBA_REFERENCE_HEIGHT := 25.2
@@ -32,6 +33,9 @@ var _normalized_parent: SubViewport
 var _silhouette_parent: SubViewport
 var _skeleton_in_world := Transform3D.IDENTITY
 var _mesh_shadow_modes: Dictionary[MeshInstance3D, int] = {}
+var _first_person_bodies: Dictionary[MeshInstance3D, MeshInstance3D] = {}
+var _first_person_eye_from_head := Vector3.ZERO
+var _first_person := false
 var _support_foot := -1
 var _support_anchor := Vector3.ZERO
 var _support_release := 0.0
@@ -218,10 +222,52 @@ func get_ik_bindings() -> int:
 	return _bound_feet
 
 
-## Eye position in the unit-height body for the first-person view: on the head
-## bone and far enough forward that the face stays behind the near plane.
+func prepare_first_person() -> void:
+	var head: int = rig.bones["head"]
+	var head_rest := rig.rest_to_rig * rig.skeleton.get_bone_global_rest(head)
+	var eye := head_rest.origin + Vector3.UP * 0.055
+	if rig.bones.has("leftEye") and rig.bones.has("rightEye"):
+		eye = rig.rest_point(rig.bones["leftEye"]).lerp(rig.rest_point(rig.bones["rightEye"]), 0.5)
+	# Look down past the chest from just in front of the eye joints.
+	_first_person_eye_from_head = head_rest.affine_inverse() * (eye + BODY_FORWARD * 0.10)
+	for original in _mesh_shadow_modes:
+		var body_mesh := Loader.first_person_mesh(original, rig)
+		if body_mesh == original.mesh:
+			continue
+		# Camera culling leaves the full mesh available to the light.
+		original.layers = 1 << (FIRST_PERSON_HIDDEN_LAYER - 1)
+		if body_mesh == null:
+			continue
+		var body := MeshInstance3D.new()
+		body.name = "FirstPersonBody"
+		body.mesh = body_mesh
+		body.skin = original.skin
+		body.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		body.hide()
+		original.add_child(body)
+		body.skeleton = body.get_path_to(rig.skeleton)
+		_first_person_bodies[original] = body
+
+
+func set_first_person(enabled: bool) -> void:
+	_first_person = enabled
+	for body in _first_person_bodies.values():
+		body.visible = enabled
+	if enabled:
+		_sync_first_person_blend_shapes()
+
+
+func _sync_first_person_blend_shapes() -> void:
+	for original in _first_person_bodies:
+		var body := _first_person_bodies[original]
+		for shape in body.get_blend_shape_count():
+			body.set_blend_shape_value(shape, original.get_blend_shape_value(shape))
+
+
+## The animated eye in unit-height rig coordinates, independent of render space.
 func first_person_eye() -> Vector3:
-	return Vector3(0.0, rig.rest_point(rig.bones["head"]).y + 0.055, BODY_FORWARD.z * 0.15)
+	var head_pose := rig.skeleton.get_bone_global_pose(rig.bones["head"])
+	return rig.rest_to_rig * head_pose * _first_person_eye_from_head
 
 
 func commit_collision(profile: Dictionary, revision: int) -> void:
@@ -510,6 +556,8 @@ func _pose(target: Loader.Rig, state: Dictionary, walk: GbaWalk, stop: GbaWalkSt
 			fraction = fposmod(_time, length) / length
 		var t := minf(fraction * length, maxf(0.0, length - 0.0001))
 		target.player.seek(t, true)
+		if detailed and _first_person:
+			_sync_first_person_blend_shapes()
 		var hips: int = target.bones["hips"]
 		var hip_pose := sk.get_bone_pose_position(hips)
 		var hip_rest := sk.get_bone_rest(hips).origin

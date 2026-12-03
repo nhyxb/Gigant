@@ -105,6 +105,7 @@ func choose_role(next_role: int) -> bool:
 	simulation.attach_world_core(world.authority)
 	giant.setup(world.height, world.origin, model_paths, world.authority)
 	if next_role == Role.GIANT:
+		giant.prepare_first_person()
 		_giant_presentation = GiantPresentation.new()
 		add_child(_giant_presentation)
 		_giant_presentation.setup(world.sun, world.environment.environment)
@@ -328,6 +329,10 @@ func _apply_action(action: StringName) -> void:
 			third_person = not third_person
 		else:
 			giant_third_person = not giant_third_person
+			camera.set_cull_mask_value(Actor.FIRST_PERSON_HIDDEN_LAYER, giant_third_person)
+			_giant_presentation.foreground_camera.set_cull_mask_value(
+					Actor.FIRST_PERSON_HIDDEN_LAYER, giant_third_person)
+			giant.set_first_person(not giant_third_person)
 			_camera_eye_y = NAN
 		return
 	# ADR-22: 人类观察者同样按相邻档调节巨人身高，L1 的原子切档路径不变。
@@ -440,15 +445,12 @@ func _update_camera(state: Dictionary, delta: float) -> void:
 		camera.fov = 72.0
 	else:
 		var height_m := float(state["visual_scale"]) * 50.0
-		var eye_y := float(state["camera_height_m"])
 		if giant_third_person:
+			var eye_y := float(state["camera_height_m"])
 			eye.y += lerpf(eye_y, eye_y * 0.55, giant.sitting_amount)
 			pullback = Basis(Vector3.UP, _yaw).z * height_m * 0.88
 		else:
-			# The eye rests on the head bone and moves to the front of the face.
-			var head := giant.first_person_eye() * height_m
-			eye.y += lerpf(head.y, head.y * 0.55, giant.sitting_amount)
-			eye -= Basis(Vector3.UP, _yaw).z * head.z
+			eye = giant.to_global(giant.first_person_eye() * height_m)
 		camera.fov = state["camera_fov_degrees"]
 	var snap := is_nan(_camera_eye_y)
 	if snap:

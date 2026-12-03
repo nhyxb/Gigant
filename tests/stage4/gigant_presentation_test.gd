@@ -170,6 +170,21 @@ func _check_giant_presentation() -> void:
 	for frame in 3:
 		await physics_frame
 	_expect(not sandbox.giant_third_person, "V switches the giant to first person")
+	var head_layer := Sandbox.Actor.FIRST_PERSON_HIDDEN_LAYER
+	var foreground_camera := sandbox._giant_presentation.foreground_camera
+	_expect(not sandbox.camera.get_cull_mask_value(head_layer) and not foreground_camera.get_cull_mask_value(head_layer),
+			"both giant cameras hide the head in first person")
+	var bodies := sandbox.giant._first_person_bodies
+	_expect(bodies.size() == 1, "the mixed whitebox mesh keeps a first-person body")
+	for original in bodies:
+		var body: MeshInstance3D = bodies[original]
+		var full := original.mesh.surface_get_arrays(0)
+		var visible := body.mesh.surface_get_arrays(0)
+		_expect(original.get_layer_mask_value(head_layer) and body.visible and
+				visible[Mesh.ARRAY_INDEX].size() == full[Mesh.ARRAY_VERTEX].size() - 72,
+				"only the two head boxes are removed from the whitebox color pass")
+	_expect(not sandbox.giant._proxy_meshes[0].get_layer_mask_value(head_layer),
+			"the complete shadow rig bypasses the first-person mask")
 	var eye := sandbox.camera.global_position - giant.global_position
 	_expect(Vector2(eye.x, eye.z).length() < height * 0.2 and absf(eye.y - height * 0.9) < height * 0.12,
 			"the first-person eye sits on the head (offset %s)" % eye)
@@ -182,6 +197,8 @@ func _check_giant_presentation() -> void:
 	_expect(sandbox.giant_third_person and
 			absf(Vector3(sandbox.camera.global_position - giant.global_position).length() - third_distance) < 0.5,
 			"V returns to the third-person arm")
+	_expect(sandbox.camera.get_cull_mask_value(head_layer) and foreground_camera.get_cull_mask_value(head_layer),
+			"both giant cameras restore the complete third-person model")
 
 	# Walking stores one vector outline per contact and presents it on the ground.
 	var landed := await _walk_until(sandbox, 2)

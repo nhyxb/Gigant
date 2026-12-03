@@ -305,6 +305,16 @@ float GigantTerrainHeight::sample_world_base(double p_wx, double p_wz) const {
 	return (float)(base + hills + river + ridge);
 }
 
+float GigantTerrainHeight::sample_world_with_relief(double p_wx, double p_wz, double &r_relief) const {
+	double base = 0.0;
+	double hills = 0.0;
+	double river = 0.0;
+	double ridge = 0.0;
+	_eval_base_layers(p_wx, p_wz, base, hills, river, ridge);
+	r_relief = (hills - HILLS_MEAN) + ridge;
+	return (float)(base + hills + river + ridge);
+}
+
 float GigantTerrainHeight::sample_world_before_river(double p_wx, double p_wz) const {
 	double base, hills, river, ridge;
 	_eval_base_layers(p_wx, p_wz, base, hills, river, ridge, false);

@@ -1,22 +1,17 @@
 shader_type spatial;
-// 正式 Toroidal 2.5D Clipmap 地形着色器（ADR-15 §5.4 / ADR-17 §4）。
-//
-// Mobile 基线铁律（AGENTS.md §2；先在 Mobile 验证，Forward+ 仅开发对照）：
-//   * 只用 Vulkan core 能力（顶点纹理采样 + 片元屏幕空间导数 dFdx/dFdy 法线），
-//     无 Forward+ 专属特性（无体积雾/计算着色器/贴花）；
-//   * 允许接收方向光阴影（去掉 shadows_disabled），地形节点自身保持 SHADOW_CASTING_SETTING_OFF；
-//   * 每级一个 MeshInstance，着色器极简；u_surface_mask 在 vertex() 采样避免 TBDR 片元多纹理开销。
-//
-// toroidal 存储的 mediump 安全 UV 路径（ADR-15 §5.4；全部整数步进，fp16 下逐步精确）：
-//   1. 网格属性 attr = (k−64)·s → k = attr·(1/s) + 64 ∈ [0,128]
-//   2. slot = mod(k + u_wrap, 129) ∈ [0,128]
-//   3. uv = (slot + 0.5)·(1/129) ∈ (0,1)
-//   4. filter_nearest：对高度与地表控制同址 toroidal 存储，跨 wrap 接缝零混色。
+#include "res://assets/shaders/gigant_sky_color.gdshaderinc"
+// Heights and the ground mask use the same world-cell torus. The ground
+// mask is reconstructed after seam morphing; Vulkan linear repeat handles
+// interpolation between physical slots 128 and 0 on both renderers.
 
 render_mode cull_back, diffuse_lambert, specular_disabled;
 
 uniform sampler2D u_height : filter_nearest, repeat_disable; // R32F 129x129 toroidal 存储
-uniform sampler2D u_surface_mask : filter_nearest, repeat_disable; // RGBA8 129x129 (R:路网 G:城市硬化 B:河谷浅滩 A:脚印变化幅度)
+uniform sampler2D u_surface_mask : filter_linear, repeat_enable; // RGBA8 129x129 (R:路网 G:城市硬化 B:河谷浅滩 A:0-0.45 区域废墟暗斑 / 0.55-1.0 翻土)
+uniform sampler2D u_relief : filter_nearest, repeat_disable; // R32F 129x129 丘陵与山脊的起伏量（与高度同址）
+uniform float u_relief_scale = 1.0; // 观察高度越高，几何起伏越小；破坏深度不参与
+uniform vec2 u_relief_focus = vec2(0.0); // 保留完整起伏的近域中心（局部场景 XZ）
+uniform vec2 u_relief_range = vec2(0.0, 1.0); // 近域内径 / 外径（米）
 uniform vec2 u_inv_s;   // 1 / s_L（2 的幂，每级常量）
 uniform vec2 u_inv_129; // 1 / 129（每级常量）
 uniform vec2 u_wrap;    // 窗口起点 mod 129 ∈ [0,128]（每级常量；toroidal 寻址）
@@ -26,7 +21,22 @@ uniform bool u_has_finer = false;
 uniform bool u_has_coarser = false;
 uniform vec2 u_finer_wrap;
 uniform sampler2D u_finer_height : filter_nearest, repeat_disable;
-uniform sampler2D u_finer_surface : filter_nearest, repeat_disable;
+uniform sampler2D u_coarser_surface : filter_linear, repeat_enable;
+uniform vec2 u_coarser_wrap;
+uniform vec2 u_coarser_bias;
+uniform float u_spacing = 1.0;
+uniform vec2 u_macro_center;
+uniform float u_macro_blend = 0.0;
+uniform float u_horizon_far = 0.0;
+uniform sampler2D u_regional_map : filter_linear, repeat_disable;
+uniform vec2 u_regional_center;
+uniform float u_regional_extent = 0.0;
+uniform sampler2D u_giant_shadow : filter_linear, repeat_disable;
+uniform vec3 u_shadow_center;
+uniform vec3 u_shadow_u;
+uniform vec3 u_shadow_v;
+uniform float u_shadow_strength = 0.0;
+uniform sampler2D u_finer_relief : filter_nearest, repeat_disable;
 
 uniform vec3 u_layer0_albedo; // 荒野河谷草甸
 uniform vec3 u_layer1_albedo; // 丘陵台地坡面
@@ -39,7 +49,38 @@ uniform vec4 u_layer3_control; // x: 路网强度 y: CraterStamp z: 城市硬化
 
 varying float v_height;
 varying vec3 v_world;
-varying vec4 v_surface;
+varying vec2 v_grid;
+varying vec3 v_normal;
+
+vec2 height_uv(vec2 cell) {
+	return (mod(clamp(cell, vec2(0.0), vec2(128.0)) + u_wrap, 129.0) + 0.5) * u_inv_129;
+}
+
+float flattened_height(vec2 cell, float flatten) {
+	vec2 uv = height_uv(cell);
+	return texture(u_height, uv).r - texture(u_relief, uv).r * flatten;
+}
+
+vec4 ground_mask(vec2 grid, vec2 wrap, sampler2D mask) {
+	vec2 uv = (mod(clamp(grid, vec2(0.0), vec2(128.0)) + wrap, 129.0) + 0.5) * u_inv_129;
+	return textureLod(mask, uv, 0.0);
+}
+
+float hash_cell(vec2 cell) {
+	vec3 p = fract(vec3(cell.xyx) * vec3(0.1031, 0.1030, 0.0973));
+	p += dot(p, p.yzx + 33.33);
+	return fract((p.x + p.y) * p.z);
+}
+
+float field(vec2 world, float wavelength, vec2 salt) {
+	vec2 grid = world / wavelength;
+	vec2 cell = floor(grid);
+	vec2 f = fract(grid);
+	f = f * f * (3.0 - 2.0 * f);
+	float period = 4194304.0 / wavelength;
+	return mix(mix(hash_cell(mod(cell, period) + salt), hash_cell(mod(cell + vec2(1, 0), period) + salt), f.x),
+			mix(hash_cell(mod(cell + vec2(0, 1), period) + salt), hash_cell(mod(cell + 1.0, period) + salt), f.x), f.y);
+}
 
 void vertex() {
 	vec2 k = VERTEX.xz * u_inv_s + 64.0;
@@ -47,15 +88,17 @@ void vertex() {
 	vec2 uv = (slot + 0.5) * u_inv_129;
 
 	float h = texture(u_height, uv).r;
-	vec4 surface = texture(u_surface_mask, uv);
+	float relief = texture(u_relief, uv).r;
 	vec2 from_center = abs(k - 64.0);
 	float edge = max(from_center.x, from_center.y);
+	// Move only the four cells next to the finer ring's inner seam.
+	vec2 seam_shift = u_inner_shift * clamp((36.0 - edge) / 4.0, 0.0, 1.0);
 	if (u_has_finer && edge == 32.0) {
 		// The inner ring and fine patch share the same world positions.
 		vec2 fine_k = 2.0 * (k - 32.0);
 		vec2 finer_uv = (mod(fine_k + u_finer_wrap, 129.0) + 0.5) * u_inv_129;
 		h = texture(u_finer_height, finer_uv).r;
-		surface = texture(u_finer_surface, finer_uv);
+		relief = texture(u_finer_relief, finer_uv).r;
 	} else if (u_has_coarser && edge == 64.0) {
 		// The extra fine edge vertices lie on the matching coarse edge.
 		vec2 odd = mod(k, 2.0);
@@ -63,24 +106,64 @@ void vertex() {
 			vec2 uv_a = (mod(k - odd + u_wrap, 129.0) + 0.5) * u_inv_129;
 			vec2 uv_b = (mod(k + odd + u_wrap, 129.0) + 0.5) * u_inv_129;
 			h = 0.5 * (texture(u_height, uv_a).r + texture(u_height, uv_b).r);
-			surface = 0.5 * (texture(u_surface_mask, uv_a) + texture(u_surface_mask, uv_b));
+			relief = 0.5 * (texture(u_relief, uv_a).r + texture(u_relief, uv_b).r);
 		}
+	} else if (seam_shift.x + seam_shift.y > 0.0) {
+		// Resample the coarse triangle at the moved vertex.
+		vec2 fraction = seam_shift * u_inv_s;
+		float major = max(fraction.x, fraction.y);
+		float minor = min(fraction.x, fraction.y);
+		vec2 axis = fraction.x >= fraction.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+		vec2 uv_axis = (mod(slot + axis, 129.0) + 0.5) * u_inv_129;
+		vec2 uv_diagonal = (mod(slot + 1.0, 129.0) + 0.5) * u_inv_129;
+		h = h * (1.0 - major) + texture(u_height, uv_axis).r * (major - minor)
+				+ texture(u_height, uv_diagonal).r * minor;
+		relief = relief * (1.0 - major) + texture(u_relief, uv_axis).r * (major - minor)
+				+ texture(u_relief, uv_diagonal).r * minor;
 	}
+	// Hill and ridge relief fades with the observation height (ADR-20 表现层附录 §2).
+	// Footprint depth lives in the height texel and keeps its full size.
+	vec2 world_xz = (MODEL_MATRIX * vec4(VERTEX.x + seam_shift.x, 0.0, VERTEX.z + seam_shift.y, 1.0)).xz;
+	float from_focus = distance(world_xz, u_relief_focus);
+	float flatten = (1.0 - u_relief_scale * (1.0 - 0.74 * u_macro_blend)) * smoothstep(u_relief_range.x, u_relief_range.y, from_focus);
+	h -= relief * flatten;
+
+	// Central differences at world-grid neighbours, one-sided at window limits.
+	// Let raster interpolation smooth the normals across all triangles.
+	vec2 step_x = vec2(1.0, 0.0);
+	vec2 step_z = vec2(0.0, 1.0);
+	float dx = flattened_height(k - step_x, flatten) - flattened_height(k + step_x, flatten);
+	float dz = flattened_height(k - step_z, flatten) - flattened_height(k + step_z, flatten);
+	vec2 span = min(k + 1.0, 128.0) - max(k - 1.0, 0.0);
+	v_normal = normalize(vec3(dx / span.x, u_spacing, dz / span.y));
+
 	VERTEX.y = VERTEX.y * u_skirt_scale + h;
-	float edge_weight = clamp((64.0 - edge) / 32.0, 0.0, 1.0);
-	VERTEX.xz += u_inner_shift * edge_weight;
+	VERTEX.xz += seam_shift;
 	v_height = h;
-	v_surface = surface;
+	v_grid = VERTEX.xz * u_inv_s + 64.0;
 	v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 }
 
 void fragment() {
-	vec3 world_n = normalize(cross(dFdx(v_world), dFdy(v_world)));
-	if (world_n.y < 0.0) {
-		world_n = -world_n;
+	float horizon = 0.0;
+	if (u_horizon_far > 0.0) {
+		horizon = smoothstep(0.61, 0.98, -VERTEX.z / u_horizon_far);
 	}
-	// Godot fragment NORMAL 需为视图空间（world_n 保留于世界空间判定陡坡）
-	NORMAL = normalize((VIEW_MATRIX * vec4(world_n, 0.0)).xyz);
+	// The last ground pixels emit exactly the background sky in the same ray
+	// direction. Both are tone-mapped by the same world viewport.
+	if (horizon > 0.0) {
+		EMISSION = gigant_sky_color(normalize(v_world - CAMERA_POSITION_WORLD)) * horizon;
+	}
+	vec3 world_n = normalize(v_normal);
+	vec4 surface = ground_mask(v_grid, u_wrap, u_surface_mask);
+	if (u_has_coarser) {
+		vec2 edge = abs(v_grid - 64.0);
+		float seam = smoothstep(54.0, 64.0, max(edge.x, edge.y));
+		if (seam > 0.0) {
+			vec2 parent_grid = v_grid * 0.5 + 32.0 + u_coarser_bias;
+			surface = mix(surface, ground_mask(parent_grid, u_coarser_wrap, u_coarser_surface), seam);
+		}
+	}
 
 	// 1) 基础荒野/坡地/山脊层次（避免高海拔城区整体饱和成岩石灰）
 	float band = clamp((v_height + 16.0) / 140.0, 0.0, 1.0);
@@ -91,25 +174,80 @@ void fragment() {
 	vec3 albedo = mix(ground, u_layer2_albedo, rock);
 
 	// 2) 浅滩河谷（B 通道 * u_layer3_control.w）：岸线砂砾 -> 浅水
-	float river_raw = clamp(v_surface.b, 0.0, 1.0) * clamp(u_layer3_control.w, 0.0, 1.0);
+	float river_fade = 1.0 - u_macro_blend;
+	float river_raw = surface.b * u_layer3_control.w * river_fade * river_fade;
+	float sea = 0.0;
+	if (u_macro_blend > 0.001) {
+		vec2 world = u_macro_center + (v_grid - 64.0) * u_spacing;
+		vec2 geography = world + vec2(262144.0, -327680.0);
+		float continent = 0.72 * field(geography, 131072.0, vec2(17, 4))
+				+ 0.21 * field(geography, 32768.0, vec2(59, 83))
+				+ 0.07 * field(geography, 8192.0, vec2(101, 35));
+		float coast = 1.0 - smoothstep(0.396, 0.414, continent);
+		float ocean = 1.0 - smoothstep(0.27, 0.402, continent);
+		float land_cover = field(geography, 8192.0, vec2(3, 78));
+		vec3 land = mix(vec3(0.062, 0.129, 0.071), vec3(0.219, 0.225, 0.124), land_cover * 0.68 + 0.32 * continent);
+		vec3 shore = mix(land, vec3(0.227, 0.220, 0.141), 1.0 - smoothstep(0.405, 0.432, continent));
+		vec3 sea_color = mix(vec3(0.046, 0.193, 0.220), vec3(0.020, 0.091, 0.164), ocean);
+		albedo = mix(albedo, mix(shore, sea_color, coast), u_macro_blend);
+		sea = coast * u_macro_blend;
+
+		float drainage = field(geography, 32768.0, vec2(41, 117))
+				+ 0.10 * field(geography, 8192.0, vec2(61, 27));
+		float channel = 1.0 - smoothstep(0.002, 0.010, abs(drainage - 0.56));
+		float watershed = smoothstep(0.24, 0.52, field(geography, 65536.0, vec2(42, 11)));
+		river_raw = max(river_raw, channel * watershed * (1.0 - coast) * u_macro_blend * 0.76);
+	}
 	float bank_w = smoothstep(0.06, 0.34, river_raw);
 	float water_w = smoothstep(0.36, 0.72, river_raw);
 	vec3 river_col = mix(u_river_sand_albedo, u_river_water_albedo, water_w);
 	albedo = mix(albedo, river_col, bank_w);
 
+	// The regional map holds roads and settlements independently of geometric LOD.
+	float atlas_weight = 0.0;
+	if (u_regional_extent > 0.0) {
+		float distance_weight = smoothstep(9000.0, 24000.0, length(VERTEX));
+		vec2 atlas_uv = (v_world.xz - u_regional_center) / u_regional_extent + 0.5;
+		vec2 edge = abs(atlas_uv - 0.5);
+		atlas_weight = distance_weight * (1.0 - smoothstep(0.36, 0.49, max(edge.x, edge.y)));
+		if (atlas_weight > 0.0) {
+			surface.rg = mix(surface.rg, textureLod(u_regional_map, atlas_uv, 0.0).rg, atlas_weight);
+		}
+	}
+	NORMAL = normalize((VIEW_MATRIX * vec4(mix(world_n, vec3(0.0, 1.0, 0.0), sea * 0.96), 0.0)).xyz);
+
 	// 3) 城市水泥硬化区（G 通道 * u_layer3_control.z）：避开深水河槽
-	float urban_w = clamp(v_surface.g, 0.0, 1.0) * clamp(u_layer3_control.z, 0.0, 1.0) * (1.0 - water_w);
-	albedo = mix(albedo, u_urban_albedo, urban_w * 0.92);
+	float urban_w = surface.g * u_layer3_control.z * (1.0 - max(water_w, sea));
+	vec3 roof_color = mix(u_urban_albedo, vec3(0.322, 0.279, 0.244), max(atlas_weight, u_macro_blend));
+	albedo = mix(albedo, roof_color, urban_w * 0.94);
 
 	// 4) 16x16 @4m 路网（R 通道 * u_layer3_control.x）：深槽桥面交点保持河水穿行桥下
-	float road_raw = clamp(v_surface.r, 0.0, 1.0) * clamp(u_layer3_control.x, 0.0, 1.0);
+	float road_raw = surface.r * u_layer3_control.x * (1.0 - sea);
 	road_raw *= (1.0 - smoothstep(0.34, 0.56, river_raw));
 	float curb_w = smoothstep(0.10, 0.42, road_raw);
 	float asphalt_w = smoothstep(0.42, 0.78, road_raw);
-	vec3 road_col = mix(u_urban_albedo * 0.65, u_layer3_albedo, asphalt_w);
-	albedo = mix(albedo, road_col, curb_w);
+	float regional = max(u_macro_blend, max(atlas_weight, smoothstep(8.0, 40.0, u_spacing)));
+	vec3 road_col = mix(mix(u_urban_albedo * 0.65, u_layer3_albedo, asphalt_w),
+			vec3(0.385, 0.378, 0.352), regional);
+	albedo = mix(albedo, road_col, mix(curb_w, min(road_raw * 0.76, 0.55), regional));
 
-	float crater = v_surface.a * u_layer3_control.y;
-	ALBEDO = mix(albedo, u_urban_albedo * vec3(1.05, 0.83, 0.66), crater);
-	ROUGHNESS = mix(0.94, 0.32, water_w * (1.0 - curb_w));
+	// 5) 破坏着色（A 通道 * u_layer3_control.y）
+	//    0-0.45 区域废墟暗斑：冲击范围内坍塌建筑留下的尘灰。
+	//    0.55-1.0 翻土：脚印内被踩实的深色泥土，越深越暗。
+	float damage = surface.a * clamp(u_layer3_control.y, 0.0, 1.0);
+	float stain = smoothstep(0.02, 0.42, damage) * (1.0 - smoothstep(0.46, 0.60, damage));
+	float soil = smoothstep(0.46, 0.60, damage);
+	albedo = mix(albedo, u_urban_albedo * 0.58, stain * 0.85);
+	vec3 turned = mix(vec3(0.215, 0.158, 0.104), vec3(0.105, 0.074, 0.050), smoothstep(0.62, 1.0, damage));
+	albedo = mix(albedo, turned, soil * 0.38);
+	if (u_shadow_strength > 0.001) {
+		vec3 rel = v_world - u_shadow_center;
+		vec2 uv = vec2(dot(rel, u_shadow_u), dot(rel, u_shadow_v)) + 0.5;
+		if (all(greaterThan(uv, vec2(0.005))) && all(lessThan(uv, vec2(0.995)))) {
+			float shadow = textureLod(u_giant_shadow, uv, 0.0).a;
+			albedo *= 1.0 - u_shadow_strength * shadow;
+		}
+	}
+	ALBEDO = albedo * (1.0 - horizon);
+	ROUGHNESS = mix(0.94, 0.32, max(sea, water_w * (1.0 - curb_w)));
 }

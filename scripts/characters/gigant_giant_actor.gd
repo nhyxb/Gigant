@@ -26,6 +26,15 @@ var ik: GigantFootIK
 var contact_revision := 0
 var collision_height_m := 0.0
 var sitting_amount := 0.0
+var visual_height_m := 50.0
+var _previous_visual_height_m := 50.0
+var _normalized_parent: SubViewport
+var _silhouette_parent: SubViewport
+var _skeleton_in_world := Transform3D.IDENTITY
+var _mesh_shadow_modes: Dictionary[MeshInstance3D, int] = {}
+var _support_foot := -1
+var _support_anchor := Vector3.ZERO
+var _support_release := 0.0
 
 var _distant: Loader.Rig
 var _proxy_mesh: MeshInstance3D
@@ -97,6 +106,8 @@ func setup(world_height: GigantTerrainHeight, origin: GigantFloatingOrigin, path
 	_authority = authority
 	_origin = origin
 	rig = Loader.load_character(paths)
+	for mesh: MeshInstance3D in rig.root.find_children("*", "MeshInstance3D", true, false):
+		_mesh_shadow_modes[mesh] = mesh.cast_shadow
 	rig.root.name = "DetailedGiant"
 	add_child(rig.root)
 	_distant = Loader.make_whitebox(Color("535b65"))
@@ -150,6 +161,7 @@ func setup(world_height: GigantTerrainHeight, origin: GigantFloatingOrigin, path
 func _on_origin_shifted(offset: Vector3) -> void:
 	ik.set_origin_global(_origin.get_origin_chunk_x(), _origin.get_origin_chunk_z(), _origin.get_origin_offset())
 	_solved_root += offset
+	_support_anchor += offset
 	_stop_support_world += offset
 	_stop_lead_world += offset
 	_stop_trail_start_world += offset
@@ -161,12 +173,18 @@ func _on_origin_shifted(offset: Vector3) -> void:
 
 func _capture_ik() -> void:
 	_solved = ik.get_last_solve()["feet"]
-	_solved_height = rig.root.scale.y
+	_solved_height = visual_height_m
 	_solved_root = global_position
 
 
 func get_ik_bindings() -> int:
 	return _bound_feet
+
+
+## Eye position in the unit-height body for the first-person view: on the head
+## bone and far enough forward that the face stays behind the near plane.
+func first_person_eye() -> Vector3:
+	return Vector3(0.0, rig.rest_point(rig.bones["head"]).y + 0.055, BODY_FORWARD.z * 0.15)
 
 
 func commit_collision(profile: Dictionary, revision: int) -> void:
@@ -197,6 +215,25 @@ func _make_contact_shape(size: Vector2) -> ConvexPolygonShape3D:
 	return shape
 
 
+func set_render_spaces(foreground: SubViewport, silhouette: SubViewport) -> void:
+	if foreground != _normalized_parent:
+		_normalized_parent = foreground
+		rig.root.reparent(foreground if foreground else self, false)
+		rig.root.transform = Transform3D.IDENTITY
+		for mesh in _mesh_shadow_modes:
+			mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if foreground else _mesh_shadow_modes[mesh]
+		rig.root.reset_physics_interpolation()
+	if silhouette != _silhouette_parent:
+		_silhouette_parent = silhouette
+		_distant.root.reparent(silhouette if silhouette else self, false)
+		_distant.root.transform = Transform3D.IDENTITY
+		_distant.root.reset_physics_interpolation()
+
+
+func interpolated_visual_height() -> float:
+	return lerpf(_previous_visual_height_m, visual_height_m, Engine.get_physics_interpolation_fraction())
+
+
 func present(state: Dictionary, delta: float) -> void:
 	var location: Dictionary = state["position"]
 	global_position = _origin.local_from_global(location["chunk_x"], location["chunk_z"], location["offset"])
@@ -207,10 +244,13 @@ func present(state: Dictionary, delta: float) -> void:
 	var mode := int(state["simulation"])
 	rig.root.visible = mode == GigantGiantSimulation.S0
 	_distant.root.visible = mode != GigantGiantSimulation.S2
-	_proxy_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY if rig.root.visible else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_proxy_mesh.cast_shadow = (GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
+			if rig.root.visible and not _silhouette_parent else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF)
 	sitting_amount = _sit_amount(state)
 
-	var height_m := float(state["visual_scale"]) * 50.0
+	_previous_visual_height_m = visual_height_m
+	visual_height_m = float(state["visual_scale"]) * 50.0
+	var height_m := visual_height_m
 	var breath_scale := clampf(log(maxf(height_m, 50.0) / 50.0) / log(64.0), 0.0, 1.0)
 	_time += delta
 	_breath_phase = fposmod(_breath_phase + delta * lerpf(1.45, 0.85, breath_scale), TAU)
@@ -228,7 +268,12 @@ func present(state: Dictionary, delta: float) -> void:
 	_tier = state["tier"]
 
 	if mode == GigantGiantSimulation.S0:
-		rig.root.scale = Vector3.ONE * height_m
+		rig.root.scale = Vector3.ONE * (1.0 if _normalized_parent else height_m)
+		if _normalized_parent:
+			rig.root.rotation.y = rotation.y
+		_skeleton_in_world = (global_transform * Transform3D(Basis.from_scale(Vector3.ONE * height_m),
+				Vector3.ZERO)) * rig.rest_to_rig
+		ik.set_world_transform_override(_normalized_parent != null, _skeleton_in_world)
 		_walk.sample(_gait, height_m, swing_window_s)
 		_handle_state_transitions(next_action, moving, next_stop_phase, next_stop_lead,
 				next_stop_carry, height_m, stride)
@@ -252,6 +297,7 @@ func present(state: Dictionary, delta: float) -> void:
 
 	if mode == GigantGiantSimulation.S0:
 		var authored := _pose(rig, state, _walk, _stop, true)
+		_update_support_lock(state, height_m, stride, delta)
 		_aim_feet(state, height_m, stride, authored)
 		rig.skeleton.advance(delta)
 		_has_posed = true
@@ -262,9 +308,11 @@ func present(state: Dictionary, delta: float) -> void:
 		_impact_ready = false
 
 	if _distant.root.visible:
-		_distant.root.scale = Vector3.ONE * height_m
+		_distant.root.scale = Vector3.ONE * (1.0 if _silhouette_parent else height_m)
+		if _silhouette_parent:
+			_distant.root.rotation.y = rotation.y
 		_distant_time += delta
-		if _distant_time >= 0.08 or state_changed:
+		if _distant_time >= 0.08 or state_changed or _silhouette_parent:
 			_distant_walk.sample(_gait, height_m, swing_window_s)
 			_pose(_distant, state, _distant_walk, _distant_stop, false)
 			_distant_time = 0.0
@@ -364,7 +412,7 @@ func _pose(target: Loader.Rig, state: Dictionary, walk: GbaWalk, stop: GbaWalkSt
 	if target.player != null and target.player.is_playing():
 		target.player.stop()
 
-	var height_m := target.root.scale.y
+	var height_m := visual_height_m
 	sk.reset_bone_poses()
 
 	if state["action"] == GigantGiantSimulation.WALKING and _stop_phase == GigantGiantSimulation.STOP_SETTLE:
@@ -617,6 +665,21 @@ func _turn_bone(target: Loader.Rig, key: String, axis: Vector3, angle: float) ->
 	target.skeleton.set_bone_global_pose(id, pose)
 
 
+func _update_support_lock(state: Dictionary, height_m: float, stride: float, delta: float) -> void:
+	if not state["moving"] or _stop_phase != GigantGiantSimulation.STOP_NONE or state["attack_locked"]:
+		_support_foot = -1
+		return
+	var swing := _walk.apex_foot()
+	if swing >= 0 and 1 - swing != _support_foot:
+		_support_foot = 1 - swing
+		_support_anchor = _current_sole_world(_support_foot, height_m, stride)
+		_support_release = 0.0
+	if _support_foot != -1 and not _walk.planted(_support_foot):
+		_support_release += delta / 0.10
+		if _support_release >= 1.0:
+			_support_foot = -1
+
+
 func _aim_feet(state: Dictionary, height_m: float, stride: float, authored: bool) -> void:
 	if not is_equal_approx(height_m, _ik_height):
 		_ik_height = height_m
@@ -631,7 +694,8 @@ func _aim_feet(state: Dictionary, height_m: float, stride: float, authored: bool
 	var walking_action := int(state["action"]) == GigantGiantSimulation.WALKING
 	if authored:
 		for foot in 2:
-			ik.set_foot_goal(foot, false, Vector3.ZERO, false)
+			var held := foot == _support_foot and _support_release == 0.0
+			ik.set_foot_goal(foot, held, _support_anchor if held else Vector3.ZERO, held, true)
 		return
 
 	if walking_action and _stop_phase == GigantGiantSimulation.STOP_SETTLE:
@@ -678,6 +742,8 @@ func _aim_feet(state: Dictionary, height_m: float, stride: float, authored: bool
 			target.z += height_m * 0.335 * smooth_sit
 		var goal := to_global(target)
 		goal.y = _ground_at(goal) + target.y
+		if foot == _support_foot:
+			goal = _support_anchor.lerp(goal, smoothstep(0.0, 1.0, _support_release))
 		ik.set_foot_goal(foot, true, goal, planted, walking)
 
 
@@ -705,8 +771,8 @@ func _update_contacts() -> void:
 			_disable_contact(index)
 	if sitting_amount >= 0.995:
 		var hips: Vector3 = rig.skeleton.get_bone_global_pose(rig.bones["hips"]).origin
-		var support := rig.skeleton.to_global(hips) + global_basis * rig.seat_from_hips * rig.root.scale.y
-		var seat := global_position + (support - global_position) * (collision_height_m / rig.root.scale.y)
+		var support := _skeleton_in_world * hips + global_basis * rig.seat_from_hips * visual_height_m
+		var seat := global_position + (support - global_position) * (collision_height_m / visual_height_m)
 		var ground_y := _ground_at(seat)
 		if absf(seat.y - ground_y) <= maxf(0.30, collision_height_m * 0.035):
 			seat.y = ground_y

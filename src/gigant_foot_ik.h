@@ -25,6 +25,7 @@ public:
 	bool set_foot_rest(int p_foot, const Basis &p_frame, double p_forward_m);
 	void set_foot_goal(int p_foot, bool p_override, const Vector3 &p_sole, bool p_grounded,
 			bool p_keep_pitch = false);
+	void set_world_transform_override(bool p_enabled, const Transform3D &p_transform);
 	void set_proxy_mask(uint32_t p_mask);
 	void set_timing_enabled(bool p_enabled);
 	Dictionary get_last_solve() const;
@@ -67,6 +68,8 @@ private:
 	};
 	std::array<FootInput, 2> inputs;
 
+	Transform3D world_transform_override;
+	bool use_world_transform_override = false;
 	uint32_t proxy_mask = 0;
 	bool timing_enabled = false;
 	int sample_count = 0;

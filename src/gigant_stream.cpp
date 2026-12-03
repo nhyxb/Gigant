@@ -33,6 +33,11 @@ int64_t floor_div_i64(int64_t p_a, int64_t p_b) {
 	}
 	return q;
 }
+
+double distance_to_chunk_axis(double p_center, int64_t p_chunk) {
+	const double start = double(p_chunk * CHUNK_M);
+	return std::clamp(p_center, start, start + CHUNK_M) - p_center;
+}
 } // namespace
 
 GigantStreamScheduler::GigantStreamScheduler() {
@@ -188,8 +193,7 @@ void GigantStreamScheduler::sync_giant(const Ref<GigantGiantSimulation> &p_giant
 	synced_roaming_center_x = double(center.chunk_x) * CHUNK_M + center.x;
 	synced_roaming_center_z = double(center.chunk_z) * CHUNK_M + center.z;
 	if (entering_on_demand) {
-		wanted[RING_S2].clear();
-		_diff_ring(RING_S2);
+		_update_ring_coverage(RING_S2, {});
 	}
 }
 
@@ -201,13 +205,7 @@ void GigantStreamScheduler::set_city_detail(int64_t p_detail, int64_t p_prefetch
 	}
 	city_detail = p_detail;
 	city_prefetch_detail = p_prefetch_detail;
-	uint32_t mask = 0;
-	for (int64_t ring : {RING_S0, RING_S1}) {
-		if (ring > city_prefetch_detail) {
-			mask |= 1 << ring;
-		}
-	}
-	city_ring_mask.store(mask);
+	_update_city_ring_mask(p_detail);
 	if (center_set) {
 		_recompute_wanted_sets();
 	} else {
@@ -215,9 +213,36 @@ void GigantStreamScheduler::set_city_detail(int64_t p_detail, int64_t p_prefetch
 	}
 }
 
+void GigantStreamScheduler::set_palette_ring(double p_radius_m) {
+	ERR_FAIL_COND_MSG(!std::isfinite(p_radius_m) || (p_radius_m != 0.0 && p_radius_m < 128.0),
+			"GigantStreamScheduler.set_palette_ring: radius must be 0 or at least 128 m");
+	if (p_radius_m == palette_ring_m) {
+		return;
+	}
+	palette_ring_m = p_radius_m;
+	_update_city_ring_mask(city_detail);
+	if (center_set) {
+		_recompute_wanted_sets();
+	} else {
+		dirty = true;
+	}
+}
+
+void GigantStreamScheduler::_update_city_ring_mask(int64_t p_detail) {
+	uint32_t mask = 0;
+	for (int64_t ring : { RING_S0, RING_S1 }) {
+		// Background jobs only bake city payloads for rings that will be shown.
+		const bool shown = ring > city_prefetch_detail || (ring == RING_S0 && palette_ring_m > 0.0 && p_detail < 2);
+		if (shown) {
+			mask |= 1 << ring;
+		}
+	}
+	city_ring_mask.store(mask);
+}
+
 bool GigantStreamScheduler::city_prefetch_ready() const {
 	for (int64_t ring = city_prefetch_detail + 1; ring <= city_detail; ++ring) {
-		if (wanted[ring].empty() || wanted[ring].size() != active[ring].size()) {
+		if (wanted[ring].chunk_count == 0 || wanted[ring].chunk_count != int64_t(active[ring].size())) {
 			return false;
 		}
 	}
@@ -225,6 +250,10 @@ bool GigantStreamScheduler::city_prefetch_ready() const {
 }
 
 double GigantStreamScheduler::_effective_radius(int64_t p_ring) const {
+	// Single buildings stay off once the city becomes a surface texture.
+	if (p_ring == RING_S0 && palette_ring_m > 0.0 && city_detail < 2) {
+		return std::min(ring_radius_m[RING_S0], palette_ring_m);
+	}
 	if (p_ring == RING_S0 || p_ring == RING_S1) {
 		if (p_ring <= city_prefetch_detail) {
 			return 0.0;
@@ -247,6 +276,11 @@ void GigantStreamScheduler::set_max_commits_per_frame(int64_t p_max) {
 void GigantStreamScheduler::set_max_city_commits_per_frame(int64_t p_max) {
 	ERR_FAIL_COND_MSG(p_max < 0, "GigantStreamScheduler.set_max_city_commits_per_frame: must be >= 0");
 	max_city_commits_per_frame = p_max;
+}
+
+void GigantStreamScheduler::set_max_near_city_commits_per_frame(int64_t p_max) {
+	ERR_FAIL_COND(p_max < 0);
+	max_near_city_commits_per_frame = p_max;
 }
 
 void GigantStreamScheduler::set_recenter_threshold_m(double p_meters) {
@@ -281,87 +315,113 @@ void GigantStreamScheduler::set_center_global(int64_t p_chunk_x, int64_t p_chunk
 	_recompute_wanted_sets();
 }
 
+GigantStreamScheduler::ChunkSpan GigantStreamScheduler::RingCoverage::row_at(int64_t p_z) const {
+	const int64_t index = p_z - first_z;
+	return index >= 0 && index < int64_t(rows.size()) ? rows[size_t(index)] : ChunkSpan{};
+}
+
+bool GigantStreamScheduler::RingCoverage::contains(const ChunkKey &p_key) const {
+	const ChunkSpan row = row_at(p_key.z);
+	return p_key.x >= row.begin && p_key.x < row.end;
+}
+
 void GigantStreamScheduler::_recompute_wanted_sets() {
-	for (int64_t ring = 0; ring < RING_COUNT; ring++) {
-		wanted[(size_t)ring].clear();
-		// An attached giant samples L1 directly. The S2 circle remains queryable
-		// through is_chunk_in_ring, without materializing thousands of manifests.
-		if (ring == RING_S2 && synced_roaming_radius_m >= 0.0) {
-			_diff_ring(ring);
-			continue;
-		}
-		const double radius = _effective_radius(ring);
-		if (radius <= 0.0) {
-			_diff_ring(ring);
-			continue;
-		}
-		// 候选范围（中心 ± 半径的区块包围盒，向两侧各外扩一格：
-		// AABB 恰与圆域边界相触的区块（最近距离 == 半径）也必须进入候选，合同为 ≤）。
-		const int64_t cx_lo = floor_div_i64((int64_t)std::floor(center_gx - radius) - CHUNK_M + 1, CHUNK_M);
-		const int64_t cx_hi = floor_div_i64((int64_t)std::floor(center_gx + radius) + CHUNK_M - 1, CHUNK_M);
-		const int64_t cz_lo = floor_div_i64((int64_t)std::floor(center_gz - radius) - CHUNK_M + 1, CHUNK_M);
-		const int64_t cz_hi = floor_div_i64((int64_t)std::floor(center_gz + radius) + CHUNK_M - 1, CHUNK_M);
-		const double r2 = radius * radius;
-		for (int64_t cz = cz_lo; cz <= cz_hi; cz++) {
-			const double z0 = (double)(cz * CHUNK_M);
-			const double z1 = z0 + (double)CHUNK_M;
-			const double cz_near = center_gz < z0 ? z0 : (center_gz > z1 ? z1 : center_gz);
-			for (int64_t cx = cx_lo; cx <= cx_hi; cx++) {
-				const double x0 = (double)(cx * CHUNK_M);
-				const double x1 = x0 + (double)CHUNK_M;
-				const double cx_near = center_gx < x0 ? x0 : (center_gx > x1 ? x1 : center_gx);
-				const double ddx = cx_near - center_gx;
-				const double ddz = cz_near - center_gz;
-				if (ddx * ddx + ddz * ddz <= r2) {
-					ChunkKey key;
-					key.x = cx;
-					key.z = cz;
-					key.ring = (int32_t)ring;
-					wanted[(size_t)ring].insert(key);
-				}
-			}
-		}
-		_diff_ring(ring);
+	for (int32_t ring = 0; ring < RING_COUNT; ++ring) {
+		// An attached giant queries S2 directly without loading manifests.
+		const double radius = ring == RING_S2 && synced_roaming_radius_m >= 0.0 ? 0.0 : _effective_radius(ring);
+		_update_ring_coverage(ring, _build_ring_coverage(radius));
 	}
 }
 
-void GigantStreamScheduler::_diff_ring(int64_t p_ring) {
-	const size_t ring = (size_t)p_ring;
-	// 1) 活跃 → 卸载（期望集外）。
-	std::vector<ChunkKey> to_unload;
-	to_unload.reserve(active[ring].size());
-	for (const auto &kv : active[ring]) {
-		if (wanted[ring].find(kv.first) == wanted[ring].end()) {
-			to_unload.push_back(kv.first);
-		}
+GigantStreamScheduler::RingCoverage GigantStreamScheduler::_build_ring_coverage(double p_radius) const {
+	RingCoverage coverage;
+	if (p_radius <= 0.0) {
+		return coverage;
 	}
-	for (const ChunkKey &key : to_unload) {
-		_deactivate_chunk(key);
-	}
-	// 2) 期望 → 加载（在途去重；缓存命中直挂，未命中入后台队列）。
-	for (const ChunkKey &key : wanted[ring]) {
-		if (active[ring].find(key) != active[ring].end()) {
+	// Include chunks whose closed bounds touch the circle at a grid edge.
+	const int64_t min_x = floor_div_i64(int64_t(std::floor(center_gx - p_radius)) - CHUNK_M + 1, CHUNK_M);
+	const int64_t max_x = floor_div_i64(int64_t(std::floor(center_gx + p_radius)) + CHUNK_M - 1, CHUNK_M);
+	const int64_t min_z = floor_div_i64(int64_t(std::floor(center_gz - p_radius)) - CHUNK_M + 1, CHUNK_M);
+	const int64_t max_z = floor_div_i64(int64_t(std::floor(center_gz + p_radius)) + CHUNK_M - 1, CHUNK_M);
+	const int64_t center_x = floor_div_i64(int64_t(std::floor(center_gx)), CHUNK_M);
+	const double radius_squared = p_radius * p_radius;
+	coverage.first_z = min_z;
+	coverage.rows.resize(size_t(max_z - min_z + 1));
+	for (int64_t z = min_z; z <= max_z; ++z) {
+		const double dz = distance_to_chunk_axis(center_gz, z);
+		const double dz_squared = dz * dz;
+		if (dz_squared > radius_squared) {
 			continue;
 		}
-		if (inflight.find(key) != inflight.end()) {
-			continue; // 任务在途 / 缓存命中待提交，不重复入队
-		}
-		JobResult hit;
-		if (_cache_touch(key, hit)) {
-			lru_hits += 1;
-			ring_cache_hits[ring] += 1;
-			hit.key = key;
-			inflight.insert(key);
-			{
-				std::unique_lock<std::mutex> rlock(result_mutex);
-				ready_results.push_back(std::move(hit));
+		const auto intersects = [this, dz_squared, radius_squared](int64_t x) {
+			const double dx = distance_to_chunk_axis(center_gx, x);
+			return dx * dx + dz_squared <= radius_squared;
+		};
+		// The center column intersects this row. Find each edge with the
+		// same inclusive distance test as is_chunk_in_ring().
+		int64_t lo = min_x;
+		int64_t hi = center_x;
+		while (lo < hi) {
+			const int64_t mid = lo + (hi - lo) / 2;
+			if (intersects(mid)) {
+				hi = mid;
+			} else {
+				lo = mid + 1;
 			}
-		} else {
-			lru_misses += 1;
-			ring_cache_misses[ring] += 1;
-			inflight.insert(key);
-			_enqueue_chunk_job(key);
 		}
+		const int64_t begin = lo;
+		lo = center_x;
+		hi = max_x;
+		while (lo < hi) {
+			const int64_t mid = lo + (hi - lo + 1) / 2;
+			if (intersects(mid)) {
+				lo = mid;
+			} else {
+				hi = mid - 1;
+			}
+		}
+		const int64_t end = lo + 1;
+		coverage.rows[size_t(z - min_z)] = { begin, end };
+		coverage.chunk_count += end - begin;
+	}
+	return coverage;
+}
+
+void GigantStreamScheduler::_update_ring_coverage(int32_t p_ring, RingCoverage p_next) {
+	const RingCoverage previous = std::exchange(wanted[p_ring], std::move(p_next));
+	const auto for_each_difference = [p_ring](const RingCoverage &from, const RingCoverage &exclude, auto apply) {
+		for (size_t i = 0; i < from.rows.size(); ++i) {
+			const int64_t z = from.first_z + int64_t(i);
+			const ChunkSpan row = from.rows[i];
+			const ChunkSpan other = exclude.row_at(z);
+			for (int64_t x = row.begin; x < std::min(row.end, other.begin); ++x) {
+				apply(ChunkKey{ x, z, p_ring });
+			}
+			for (int64_t x = std::max(row.begin, other.end); x < row.end; ++x) {
+				apply(ChunkKey{ x, z, p_ring });
+			}
+		}
+	};
+	for_each_difference(previous, wanted[p_ring], [this](const ChunkKey &key) { _deactivate_chunk(key); });
+	for_each_difference(wanted[p_ring], previous, [this](const ChunkKey &key) { _request_chunk(key); });
+}
+
+void GigantStreamScheduler::_request_chunk(const ChunkKey &p_key) {
+	const int32_t ring = p_key.ring;
+	if (active[ring].count(p_key) || !inflight.insert(p_key).second) {
+		return;
+	}
+	JobResult hit;
+	if (_cache_touch(p_key, hit)) {
+		lru_hits += 1;
+		ring_cache_hits[ring] += 1;
+		hit.key = p_key;
+		std::unique_lock<std::mutex> rlock(result_mutex);
+		ready_results.push_back(std::move(hit));
+	} else {
+		lru_misses += 1;
+		ring_cache_misses[ring] += 1;
+		_enqueue_chunk_job(p_key);
 	}
 }
 
@@ -566,6 +626,7 @@ void GigantStreamScheduler::_process_commit_batch() {
 	// 2) 挂载预算：单帧最多 max_commits_per_frame 个物理圈节点操作（建形状为重头）；
 	//    若启用 max_city_commits_per_frame > 0，则 S1 远景城市提交亦受单帧预算平滑，S0 仍优先直通。
 	int64_t physics_mounts = 0;
+	int64_t s0_city_mounts = 0;
 	int64_t s1_city_mounts = 0;
 	int64_t mounted = 0;
 	int64_t physics_mounted_total = 0;
@@ -590,7 +651,7 @@ void GigantStreamScheduler::_process_commit_batch() {
 		if (result.cancelled) {
 			inflight.erase(result.key);
 			++discarded_results;
-			if (wanted[ring].count(result.key) && !active[ring].count(result.key)) {
+			if (wanted[ring].contains(result.key) && !active[ring].count(result.key)) {
 				inflight.insert(result.key);
 				_enqueue_chunk_job(result.key);
 			}
@@ -600,13 +661,18 @@ void GigantStreamScheduler::_process_commit_batch() {
 			deferred.push_back(std::move(result));
 			continue;
 		}
+		if (max_near_city_commits_per_frame > 0 && result.has_city && result.key.ring == RING_S0
+				&& s0_city_mounts >= max_near_city_commits_per_frame) {
+			deferred.push_back(std::move(result));
+			continue;
+		}
 		if (max_city_commits_per_frame > 0 && result.key.ring == RING_S1
 				&& s1_city_mounts >= max_city_commits_per_frame) {
 			deferred.push_back(std::move(result));
 			continue;
 		}
 		inflight.erase(result.key); // 在途标记随消费解除（激活或丢弃皆然）
-		if (wanted[ring].find(result.key) == wanted[ring].end()
+		if (!wanted[ring].contains(result.key)
 				|| active[ring].find(result.key) != active[ring].end()) {
 			// 已出期望集或重复到达（瞬移折返等）→ 丢弃（非权威卸载路径，不入缓存）。
 			discarded_results += 1;
@@ -617,6 +683,8 @@ void GigantStreamScheduler::_process_commit_batch() {
 		if (result.key.ring == RING_PHYSICS) {
 			physics_mounts += 1;
 			physics_mounted_total += 1;
+		} else if (result.key.ring == RING_S0 && result.has_city) {
+			s0_city_mounts += 1;
 		} else if (result.key.ring == RING_S1 && result.has_city) {
 			s1_city_mounts += 1;
 		}
@@ -695,7 +763,7 @@ Dictionary GigantStreamScheduler::get_ring_stats(int64_t p_ring) const {
 	out["on_demand"] = p_ring == RING_S2 && synced_roaming_radius_m >= 0.0;
 	out["giant_scale"] = giant_scale;
 	out["active_count"] = (int64_t)active[ring].size();
-	out["wanted_count"] = (int64_t)wanted[ring].size();
+	out["wanted_count"] = wanted[ring].chunk_count;
 	out["loaded_total"] = loaded_total[ring];
 	out["unloaded_total"] = unloaded_total[ring];
 	out["cache_hits"] = ring_cache_hits[ring];
@@ -722,7 +790,7 @@ Dictionary GigantStreamScheduler::get_chunk_info(int64_t p_ring, int64_t p_chunk
 	const auto a = active[ring].find(key);
 	const bool is_active = a != active[ring].end();
 	out["ring"] = p_ring;
-	out["wanted"] = wanted[ring].find(key) != wanted[ring].end();
+	out["wanted"] = wanted[ring].contains(key);
 	out["active"] = is_active;
 	out["cached"] = lru_map.find(key) != lru_map.end();
 	out["data_size"] = is_active ? (int64_t)a->second.data.size() : 0;
@@ -814,14 +882,10 @@ bool GigantStreamScheduler::is_chunk_in_ring(int64_t p_ring, int64_t p_cx, int64
 	if (radius <= 0.0) {
 		return false;
 	}
-	const double x0 = (double)(p_cx * CHUNK_M);
-	const double x1 = x0 + (double)CHUNK_M;
-	const double z0 = (double)(p_cz * CHUNK_M);
-	const double z1 = z0 + (double)CHUNK_M;
 	const double gx = use_roaming_center ? synced_roaming_center_x : center_gx;
 	const double gz = use_roaming_center ? synced_roaming_center_z : center_gz;
-	const double dx = std::clamp(gx, x0, x1) - gx;
-	const double dz = std::clamp(gz, z0, z1) - gz;
+	const double dx = distance_to_chunk_axis(gx, p_cx);
+	const double dz = distance_to_chunk_axis(gz, p_cz);
 	return dx * dx + dz * dz <= radius * radius;
 }
 
@@ -837,8 +901,11 @@ void GigantStreamScheduler::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_city_detail", "detail", "prefetch_detail"),
 			&GigantStreamScheduler::set_city_detail, DEFVAL(-1));
 	ClassDB::bind_method(D_METHOD("city_prefetch_ready"), &GigantStreamScheduler::city_prefetch_ready);
+	ClassDB::bind_method(D_METHOD("set_palette_ring", "radius_m"), &GigantStreamScheduler::set_palette_ring);
 	ClassDB::bind_method(D_METHOD("sync_giant", "giant"), &GigantStreamScheduler::sync_giant);
 	ClassDB::bind_method(D_METHOD("set_max_commits_per_frame", "max"), &GigantStreamScheduler::set_max_commits_per_frame);
+	ClassDB::bind_method(D_METHOD("set_max_near_city_commits_per_frame", "max"),
+			&GigantStreamScheduler::set_max_near_city_commits_per_frame);
 	ClassDB::bind_method(D_METHOD("set_max_city_commits_per_frame", "max"),
 			&GigantStreamScheduler::set_max_city_commits_per_frame);
 	ClassDB::bind_method(D_METHOD("set_recenter_threshold_m", "meters"), &GigantStreamScheduler::set_recenter_threshold_m);

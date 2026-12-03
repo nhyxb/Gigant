@@ -76,6 +76,9 @@ public:
 	// 0 = detailed buildings, 1 = proxies, 2 = terrain surface.
 	void set_city_detail(int64_t p_detail, int64_t p_prefetch_detail);
 	bool city_prefetch_ready() const;
+	/// The 400 m tier keeps a ring of single LOD2 buildings around the giant while
+	/// block proxies cover the rest. 0 disables the ring (ADR-20 表现层附录 §2).
+	void set_palette_ring(double p_radius_m);
 
 	/// 每帧传入参考点（主角/相机）全局位置（ADR-08 标准形）。
 	void set_center_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset);
@@ -89,6 +92,7 @@ public:
 	void set_max_commits_per_frame(int64_t p_max);
 	/// 主线程单帧 S1 远景城市负载提交上限（0 = 不限；交互巡检可设 512 防大半径单帧尖峰）。
 	void set_max_city_commits_per_frame(int64_t p_max);
+	void set_max_near_city_commits_per_frame(int64_t p_max);
 
 	/// 中心移动多少米以上才重算期望集差分（默认 8 m；更小移动为稳态 no-op）。
 	void set_recenter_threshold_m(double p_meters);
@@ -138,6 +142,20 @@ private:
 					^ ((uint64_t)k.z * 0x94D049BB133111EBULL);
 			return (size_t)(h * 0x165667B19E3779F9ULL >> 32);
 		}
+	};
+
+	// A circle intersects a contiguous interval of chunks on each Z row.
+	struct ChunkSpan {
+		int64_t begin = 0;
+		int64_t end = 0; // Exclusive.
+	};
+	struct RingCoverage {
+		int64_t first_z = 0;
+		int64_t chunk_count = 0;
+		std::vector<ChunkSpan> rows;
+
+		ChunkSpan row_at(int64_t p_z) const;
+		bool contains(const ChunkKey &p_key) const;
 	};
 
 	struct ActiveChunk {
@@ -193,6 +211,8 @@ private:
 	double ring_radius_m[4] = { 0.0, 0.0, 0.0, 0.0 };
 	int64_t city_detail = 0;
 	int64_t city_prefetch_detail = 0;
+	double palette_ring_m = 0.0;
+	void _update_city_ring_mask(int64_t p_detail);
 	std::atomic<uint32_t> city_ring_mask{ (1 << RING_S0) | (1 << RING_S1) };
 	double giant_scale = 1.0;
 	double synced_roaming_radius_m = -1.0;
@@ -200,7 +220,7 @@ private:
 	double synced_roaming_center_z = 0.0;
 	double _effective_radius(int64_t p_ring) const;
 	std::unordered_map<ChunkKey, ActiveChunk, ChunkKeyHash> active[4];
-	std::unordered_set<ChunkKey, ChunkKeyHash> wanted[4];
+	RingCoverage wanted[4];
 	std::unordered_set<ChunkKey, ChunkKeyHash> inflight; ///< 已入队（后台任务或待提交缓存命中）防重复
 	std::deque<StaticBody3D *> pending_unloads;
 
@@ -229,6 +249,7 @@ private:
 	// ---- 主线程批量提交 ----
 	int64_t max_commits_per_frame = 16;
 	int64_t max_city_commits_per_frame = 0; ///< 0 = 不限（测试兼容）
+	int64_t max_near_city_commits_per_frame = 0;
 	Node *ring_root = nullptr; ///< 物理圈容器（本节点子级）
 	int64_t commits_total = 0;
 	int64_t commits_on_main = 0;
@@ -275,7 +296,9 @@ private:
 	double city_gen_usec_max = 0.0;
 
 	void _recompute_wanted_sets();
-	void _diff_ring(int64_t p_ring);
+	RingCoverage _build_ring_coverage(double p_radius) const;
+	void _update_ring_coverage(int32_t p_ring, RingCoverage p_next);
+	void _request_chunk(const ChunkKey &p_key);
 	void _activate_chunk(const JobResult &p_result);
 	void _deactivate_chunk(const ChunkKey &p_key);
 	void _process_commit_batch();

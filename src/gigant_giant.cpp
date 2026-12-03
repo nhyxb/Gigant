@@ -26,6 +26,7 @@ constexpr double RISE_SECONDS = 0.75;
 // 见 docs/adr/ADR-21-gba-walk-equivalence.md。
 constexpr double GBA_DRIVER_HEIGHT = 1.7047; // 模型静止身高，也是烘焙剪辑的归一化除数
 constexpr double GBA_REFERENCE_HEIGHT = 25.2; // GIANT_START_HEIGHT：体型比 R = 身高 / 25.2
+constexpr double GAIT_CLOCK_MAX_HEIGHT = 1600.0; // ADR-21 R4: higher tiers keep this cadence.
 constexpr double GBA_HALF_STEP = 0.285; // HALF_STEP
 constexpr double GBA_CONTACT_FRACTION = 0.60; // CONTACT_FRACTION：支撑相占一个循环的比例
 constexpr double GBA_SWING_LIFT_SECONDS = 0.42; // SWING_LIFT_SECONDS
@@ -55,8 +56,9 @@ double gba_body_ratio(double p_height) {
 /// 顶点平台时长（模型时钟），镜像 giant_visual.gd::_swing_hold_seconds。
 double gba_swing_hold_seconds(double p_ratio) {
 	const double span = std::sqrt(30.0) - 1.0;
+	const double clock_ratio = std::min(p_ratio, gba_body_ratio(GAIT_CLOCK_MAX_HEIGHT));
 	return GBA_SWING_HOLD_BASE_SECONDS +
-			GBA_SWING_HOLD_PER_SQRT * std::max(std::sqrt(p_ratio) - 1.0, 0.0) / span;
+			GBA_SWING_HOLD_PER_SQRT * std::max(std::sqrt(clock_ratio) - 1.0, 0.0) / span;
 }
 
 /// 抬脚 + 顶点平台 + 落脚的总模型时钟，镜像 _swing_total_seconds。
@@ -128,10 +130,6 @@ GigantGiantSimulation::SizeProfile GigantGiantSimulation::profile_for(int64_t p_
 	p.height *= factor;
 	p.foot_length *= factor;
 	p.foot_width *= factor;
-	p.stride *= factor;
-	for (int i = 0; i < up; ++i) {
-		p.speed *= 1.5;
-	}
 	p.camera_y *= factor;
 	p.fov = std::min(90.0, p.fov + 2.0 * up);
 	p.s0 *= factor;
@@ -206,15 +204,15 @@ double GigantGiantSimulation::random_unit() {
 }
 
 bool GigantGiantSimulation::request_tier_step(int64_t p_direction, double p_duration) {
-	if (height.is_null() || !can_attack() || (p_direction != -1 && p_direction != 1) ||
+	return (p_direction == -1 || p_direction == 1) && request_tier(tier + p_direction, p_duration);
+}
+
+bool GigantGiantSimulation::request_tier(int64_t p_target, double p_duration) {
+	if (height.is_null() || !can_attack() || !valid_tier(p_target) || p_target == tier ||
 			!(p_duration >= 0.5 && p_duration <= 1.0)) {
 		return false;
 	}
-	const int next = tier + p_direction;
-	if (!valid_tier(next)) {
-		return false;
-	}
-	target_tier = next;
+	target_tier = int(p_target);
 	transition_duration = p_duration;
 	transition_elapsed = 0.0;
 	transition_ready = true;
@@ -516,7 +514,7 @@ void GigantGiantSimulation::simulate(double p_delta, bool p_attack_locked) {
 
 	// gba 的 AI_WALK（6.5）只用于对手巨人；本局唯一的巨人就是玩家的巨人，
 	// 所以远处漫游与近处操控共用同一条 GIANT_WALK 速度律，跨 S0/S1/S2 边界不变速。
-	const double speed = gba_walk_speed_mps(profile.height, GBA_GIANT_WALK) * (distance > profile.roam
+	const double speed = profile.speed * (distance > profile.roam
 			? 1.0 + std::min((distance - profile.roam) / profile.roam, 1.0) : 1.0);
 	const double step_length = speed * p_delta;
 	Vector2 desired;
@@ -593,7 +591,7 @@ void GigantGiantSimulation::simulate_controlled(double p_delta, const Vector2 &p
 	yaw = std::remainder(yaw + std::clamp(turn, -TURN_RATE * p_delta, TURN_RATE * p_delta), 2.0 * HALF_TURN);
 	const Vector2 facing = heading(yaw);
 	const double alignment = std::max(double(facing.dot(p_move)), 0.0);
-	const double speed = gba_walk_speed_mps(profile_for(tier).height, GBA_GIANT_WALK);
+	const double speed = profile_for(tier).speed;
 	if (advance_walk(p_delta, facing, speed * alignment, !can_attack(), false)) {
 		was_moving = true;
 		stop_entry_speed = speed * alignment;
@@ -871,6 +869,7 @@ Dictionary GigantGiantSimulation::get_state() const {
 void GigantGiantSimulation::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("setup", "quality", "height", "city", "seed", "tier", "chunk_x", "chunk_z", "offset"),
 			&GigantGiantSimulation::setup);
+	ClassDB::bind_method(D_METHOD("request_tier", "target", "duration"), &GigantGiantSimulation::request_tier, DEFVAL(0.75));
 	ClassDB::bind_method(D_METHOD("request_tier_step", "direction", "duration"), &GigantGiantSimulation::request_tier_step, DEFVAL(0.75));
 	ClassDB::bind_method(D_METHOD("set_tier_transition_ready", "ready"), &GigantGiantSimulation::set_tier_transition_ready);
 	ClassDB::bind_method(D_METHOD("step", "delta", "player_chunk_x", "player_chunk_z", "player_offset"), &GigantGiantSimulation::step);

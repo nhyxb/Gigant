@@ -88,6 +88,11 @@ void GigantFootIK::set_foot_goal(int p_foot, bool p_override, const Vector3 &p_s
 	inputs[p_foot].keep_pitch = p_keep_pitch;
 }
 
+void GigantFootIK::set_world_transform_override(bool p_enabled, const Transform3D &p_transform) {
+	use_world_transform_override = p_enabled;
+	world_transform_override = p_transform;
+}
+
 void GigantFootIK::set_proxy_mask(uint32_t p_mask) {
 	proxy_mask = p_mask;
 	if (proxy_mask != 0) {
@@ -234,7 +239,7 @@ void GigantFootIK::solve(Skeleton3D &p_skeleton) {
 	sample_count = 0;
 	proxy_hits = 0;
 	const int count = p_skeleton.get_bone_count();
-	const Transform3D to_world = p_skeleton.get_global_transform();
+	const Transform3D to_world = use_world_transform_override ? world_transform_override : p_skeleton.get_global_transform();
 	if (to_world.basis.determinant() <= 0.0f) {
 		last_feet = {};
 		return;
@@ -333,6 +338,8 @@ void GigantFootIK::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_foot_rest", "foot", "frame", "forward_m"), &GigantFootIK::set_foot_rest);
 	ClassDB::bind_method(D_METHOD("set_foot_goal", "foot", "use_goal", "sole", "grounded", "keep_pitch"),
 			&GigantFootIK::set_foot_goal, DEFVAL(false));
+	ClassDB::bind_method(D_METHOD("set_world_transform_override", "enabled", "transform"),
+			&GigantFootIK::set_world_transform_override);
 	ClassDB::bind_method(D_METHOD("set_proxy_mask", "collision_mask"), &GigantFootIK::set_proxy_mask);
 	ClassDB::bind_method(D_METHOD("set_timing_enabled", "enabled"), &GigantFootIK::set_timing_enabled);
 	ClassDB::bind_method(D_METHOD("get_last_solve"), &GigantFootIK::get_last_solve);

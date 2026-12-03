@@ -117,7 +117,16 @@ func _process(_delta: float) -> bool:
 			_sched.set_center_global(40, 0, Vector3.ZERO) # +2560 m（预算 2/帧观察）
 		8:
 			_check_budget_and_origin_shift()
+			_sched.set_max_commits_per_frame(16)
 			_phase = 9
+			# Retarget diagonally and return before the first loads can commit.
+			_sched.set_center_global(0, 0, Vector3(-113.25, 0.0, -30.5))
+			_sched.set_center_global(0, 0, Vector3(-105.5, 0.0, -57.75))
+			_sched.set_center_global(0, 0, Vector3(-113.25, 0.0, -30.5))
+		9:
+			_membership_crosscheck(-113.25, -30.5)
+			_check_physics_bodies()
+			_phase = 10
 		_:
 			_check_final_stats()
 			_finish()
@@ -257,7 +266,7 @@ func _check_final_stats() -> void:
 
 
 func _membership_crosscheck(center_x: float, center_z: float) -> void:
-	# 期望集合同独立口径交叉核对：候选包围盒内逐块比对 active == in_ring。
+	# Compare both stream states against the direct distance query.
 	var radius := [PHYS_RADIUS, S0_RADIUS, S1_RADIUS, S2_BASE_RADIUS]
 	for ring in 4:
 		var r: float = radius[ring]
@@ -269,10 +278,10 @@ func _membership_crosscheck(center_x: float, center_z: float) -> void:
 			for cx in range(ccx - span, ccx + span + 1):
 				var expect: bool = _sched._chunk_in_ring(ring, cx, cz)
 				var info := _sched.get_chunk_info(ring, cx, cz)
-				if bool(info["active"]) != expect:
+				if bool(info["wanted"]) != expect or bool(info["active"]) != expect:
 					mismatch += 1
 		_expect(mismatch == 0,
-				"圈 %d 活跃集与距离合同逐块一致（%d 块不一致）" % [ring, mismatch])
+				"圈 %d 期望集和活跃集与距离合同逐块一致（%d 块不一致）" % [ring, mismatch])
 
 
 func _check_physics_bodies() -> void:

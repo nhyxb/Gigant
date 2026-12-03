@@ -168,6 +168,27 @@ bool GigantQualityProfile::_validate_and_store(const Dictionary &p_data) {
 		}
 	}
 
+	// Optional presentation budgets. Absent fields keep the desktop defaults.
+	Dictionary effects;
+	if (p_data.has("effects") && p_data["effects"].get_type() == Variant::DICTIONARY) {
+		effects = p_data["effects"];
+	}
+	if (effects.has("debris_per_impact") && !has_int(effects, "debris_per_impact")) {
+		_err("effects.debris_per_impact must be an integer");
+	}
+	if (effects.has("dust_per_impact") && !has_int(effects, "dust_per_impact")) {
+		_err("effects.dust_per_impact must be an integer");
+	}
+	if (effects.has("particle_capacity_scale") && !has_int(effects, "particle_capacity_scale")) {
+		_err("effects.particle_capacity_scale must be an integer");
+	}
+	if (effects.has("footprint_cells") && !has_int(effects, "footprint_cells")) {
+		_err("effects.footprint_cells must be an integer");
+	}
+	if (effects.has("palette_ring_radius_m") && !has_num(effects, "palette_ring_radius_m")) {
+		_err("effects.palette_ring_radius_m must be a number");
+	}
+
 	if (!errors.is_empty()) {
 		return false;
 	}
@@ -191,6 +212,13 @@ bool GigantQualityProfile::_validate_and_store(const Dictionary &p_data) {
 	fog_max_distance_m = get_num(fog, "max_distance_m");
 	decal_max_on_screen = get_int(decals, "max_on_screen");
 	decal_near_max_radius_m = get_num(decals, "near_max_radius_m");
+	effect_debris_per_impact = has_int(effects, "debris_per_impact") ? get_int(effects, "debris_per_impact") : 72;
+	effect_dust_per_impact = has_int(effects, "dust_per_impact") ? get_int(effects, "dust_per_impact") : 48;
+	effect_particle_capacity_scale = has_int(effects, "particle_capacity_scale")
+			? get_int(effects, "particle_capacity_scale") : 4;
+	footprint_cell_budget = has_int(effects, "footprint_cells") ? get_int(effects, "footprint_cells") : 12288;
+	palette_ring_radius_m = has_num(effects, "palette_ring_radius_m")
+			? get_num(effects, "palette_ring_radius_m") : 1024.0;
 
 	if (background_threads_max < 1 || background_threads_max > 8) {
 		_err("background_threads_max must be within [1, 8]");
@@ -218,6 +246,16 @@ bool GigantQualityProfile::_validate_and_store(const Dictionary &p_data) {
 	}
 	if (decal_max_on_screen < 0 || decal_near_max_radius_m < 0.0) {
 		_err("decal budget must be non-negative");
+	}
+	if (effect_debris_per_impact < 0 || effect_dust_per_impact < 0 ||
+			effect_particle_capacity_scale < 1 || effect_particle_capacity_scale > 64) {
+		_err("effects particle counts must be non-negative and the capacity scale within [1, 64]");
+	}
+	if (footprint_cell_budget < 256 || footprint_cell_budget > 65536) {
+		_err("effects.footprint_cells must be within [256, 65536]");
+	}
+	if (palette_ring_radius_m < 256.0 || palette_ring_radius_m > 4096.0) {
+		_err("effects.palette_ring_radius_m must be within [256, 4096] m");
 	}
 
 	if (!errors.is_empty()) {
@@ -315,6 +353,26 @@ double GigantQualityProfile::get_decal_near_max_radius_m() const {
 	return decal_near_max_radius_m;
 }
 
+int64_t GigantQualityProfile::get_effect_debris_per_impact() const {
+	return effect_debris_per_impact;
+}
+
+int64_t GigantQualityProfile::get_effect_dust_per_impact() const {
+	return effect_dust_per_impact;
+}
+
+int64_t GigantQualityProfile::get_effect_particle_capacity_scale() const {
+	return effect_particle_capacity_scale;
+}
+
+int64_t GigantQualityProfile::get_footprint_cell_budget() const {
+	return footprint_cell_budget;
+}
+
+double GigantQualityProfile::get_palette_ring_radius_m() const {
+	return palette_ring_radius_m;
+}
+
 Dictionary GigantQualityProfile::to_dictionary() const {
 	Dictionary rings;
 	rings["physics_radius_m"] = physics_radius_m;
@@ -337,6 +395,13 @@ Dictionary GigantQualityProfile::to_dictionary() const {
 	decals["max_on_screen"] = decal_max_on_screen;
 	decals["near_max_radius_m"] = decal_near_max_radius_m;
 
+	Dictionary effects;
+	effects["debris_per_impact"] = effect_debris_per_impact;
+	effects["dust_per_impact"] = effect_dust_per_impact;
+	effects["particle_capacity_scale"] = effect_particle_capacity_scale;
+	effects["footprint_cells"] = footprint_cell_budget;
+	effects["palette_ring_radius_m"] = palette_ring_radius_m;
+
 	Dictionary out;
 	out["profile_version"] = profile_version;
 	out["platform"] = platform;
@@ -347,6 +412,7 @@ Dictionary GigantQualityProfile::to_dictionary() const {
 	out["shadow"] = shadow;
 	out["fog"] = fog;
 	out["decals"] = decals;
+	out["effects"] = effects;
 	return out;
 }
 
@@ -374,6 +440,11 @@ void GigantQualityProfile::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_fog_max_distance_m"), &GigantQualityProfile::get_fog_max_distance_m);
 	ClassDB::bind_method(D_METHOD("get_decal_max_on_screen"), &GigantQualityProfile::get_decal_max_on_screen);
 	ClassDB::bind_method(D_METHOD("get_decal_near_max_radius_m"), &GigantQualityProfile::get_decal_near_max_radius_m);
+	ClassDB::bind_method(D_METHOD("get_effect_debris_per_impact"), &GigantQualityProfile::get_effect_debris_per_impact);
+	ClassDB::bind_method(D_METHOD("get_effect_dust_per_impact"), &GigantQualityProfile::get_effect_dust_per_impact);
+	ClassDB::bind_method(D_METHOD("get_effect_particle_capacity_scale"), &GigantQualityProfile::get_effect_particle_capacity_scale);
+	ClassDB::bind_method(D_METHOD("get_footprint_cell_budget"), &GigantQualityProfile::get_footprint_cell_budget);
+	ClassDB::bind_method(D_METHOD("get_palette_ring_radius_m"), &GigantQualityProfile::get_palette_ring_radius_m);
 	ClassDB::bind_method(D_METHOD("to_dictionary"), &GigantQualityProfile::to_dictionary);
 }
 

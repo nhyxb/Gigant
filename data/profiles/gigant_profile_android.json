@@ -24,5 +24,12 @@
 	"decals": {
 		"max_on_screen": 32,
 		"near_max_radius_m": 32.0
+	},
+	"effects": {
+		"debris_per_impact": 24,
+		"dust_per_impact": 12,
+		"particle_capacity_scale": 1,
+		"footprint_cells": 3072,
+		"palette_ring_radius_m": 768.0
 	}
 }

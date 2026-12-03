@@ -17,63 +17,11 @@ constexpr int64_t SIDE = MemoryDeltaStore::SIDE;
 // The largest ADR-16 lot is 56 m wide; its building half extents are < 23 m.
 constexpr double MAX_BUILDING_HALF = 23.0;
 
-struct Point {
-	double x, z;
-};
-
-struct Bounds {
-	double left, right, top, bottom;
-};
-
-using Polygon = std::array<Point, 8>;
-constexpr Polygon CORNERS = {{{-0.30, -0.5}, {0.30, -0.5}, {0.50, -0.29}, {0.50, 0.34},
-		{0.37, 0.50}, {-0.37, 0.50}, {-0.50, 0.34}, {-0.50, -0.29}}};
-
-Polygon outline(const ContactEvent &event, double widen) {
-	Polygon shape;
-	const double c = std::cos(event.yaw);
-	const double s = std::sin(event.yaw);
-	for (size_t i = 0; i < CORNERS.size(); ++i) {
-		const double x = CORNERS[i].x * (event.width + widen);
-		const double z = CORNERS[i].z * (event.length + widen);
-		shape[i] = {x * c + z * s, z * c - x * s};
-	}
-	return shape;
-}
-
-Bounds bounds_of(const Polygon &shape) {
-	Bounds b{0, 0, 0, 0};
-	for (const Point &p : shape) {
-		b.left = std::min(b.left, p.x);
-		b.right = std::max(b.right, p.x);
-		b.top = std::min(b.top, p.z);
-		b.bottom = std::max(b.bottom, p.z);
-	}
-	return b;
-}
-
-bool overlaps(const Polygon &shape, const Bounds &bounds, Point center, double hw, double hd) {
-	if (center.x + hw < bounds.left || center.x - hw > bounds.right ||
-			center.z + hd < bounds.top || center.z - hd > bounds.bottom) {
-		return false;
-	}
-	for (size_t i = 0; i < shape.size(); ++i) {
-		const Point a = shape[i];
-		const Point b = shape[(i + 1) % shape.size()];
-		const Point inward{a.z - b.z, b.x - a.x};
-		const double dot = (center.x - a.x) * inward.x + (center.z - a.z) * inward.z;
-		if (dot + hw * std::abs(inward.x) + hd * std::abs(inward.z) < 0.0) {
-			return false;
-		}
-	}
-	return true;
-}
-
 template <typename Visitor>
-void visit_chunks(WorldPoint center, Bounds b, double padding, Visitor visit) {
+void visit_chunks(WorldPoint center, const ContactOutline &bounds, double padding, Visitor visit) {
 	const auto chunk = [](double meters) { return int64_t(std::floor(meters / SIDE)); };
-	for (int64_t z = chunk(center.z + b.top - padding); z <= chunk(center.z + b.bottom + padding); ++z) {
-		for (int64_t x = chunk(center.x + b.left - padding); x <= chunk(center.x + b.right + padding); ++x) {
+	for (int64_t z = chunk(center.z + bounds.top - padding); z <= chunk(center.z + bounds.bottom + padding); ++z) {
+		for (int64_t x = chunk(center.x + bounds.left - padding); x <= chunk(center.x + bounds.right + padding); ++x) {
 			visit(ChunkCoord{x, z});
 		}
 	}
@@ -112,59 +60,30 @@ MacroStamp encode_stamp(const ContactEvent &event) {
 	constexpr double turn = 6.2831853071795864769;
 	const auto bearing = uint16_t(std::llround(std::remainder(event.yaw, turn) * (65536.0 / turn)));
 	const double yaw = bearing * (turn / 65536.0);
-	return {event.id, {cx, cz}, x, z, bearing, uint8_t(event.kind), event.height,
+	return {event.id, {cx, cz}, x, z, bearing, uint8_t(event.kind), event.height >= 800.0, event.height,
 		event.width, event.length, event.shock_radius, std::cos(yaw), std::sin(yaw)};
 }
 
-struct DamageShape {
-	Polygon contact;
-	Bounds contact_bounds;
-	Polygon indirect;
-	Bounds indirect_bounds;
-};
-
-DamageShape damage_shape(const ContactEvent &event) {
-	const auto contact = outline(event, 0.0);
-	const auto indirect = outline(event, event.height * 0.14);
-	return {contact, bounds_of(contact), indirect, bounds_of(indirect)};
-}
-
-double building_damage(const ContactEvent &event, const DamageShape &shape,
-		const GigantCityGenerator::Building &building, bool &direct) {
-	const Point relative{building.x - event.center.x, building.z - event.center.z};
-	const double hw = building.width * 0.5;
-	const double hd = building.depth * 0.5;
-	direct = overlaps(shape.contact, shape.contact_bounds, relative, hw, hd);
-	const double scale = event.height / 50.0;
-	if (direct) {
-		return 138.0 * scale;
-	}
-	const double distance = std::hypot(std::max(0.0, std::abs(relative.x) - hw),
-			std::max(0.0, std::abs(relative.z) - hd));
-	const double wave = std::max(0.0, 1.0 - distance / event.shock_radius);
-	if (wave == 0.0) {
-		return 0.0;
-	}
-	const bool indirect = overlaps(shape.indirect, shape.indirect_bounds, relative, hw, hd);
-	return (indirect ? 94.0 : 72.0) * scale * wave;
+bool building_overlaps(const ContactOutline &shape, WorldPoint center,
+		const GigantCityGenerator::Building &building) {
+	return shape.intersects_box({building.x - center.x, building.z - center.z},
+			building.width * 0.5, building.depth * 0.5);
 }
 
 } // namespace
 
 WorldCore::Impact WorldCore::settle(const ContactEvent &event, const GigantCityGenerator &city) {
 	Impact result;
-	if (event.height >= 800.0) {
-		const auto stamp = encode_stamp(event);
-		result.macro = store.commit_macro(stamp);
+	// Every contact keeps its vector outline; from 800 m it is also the damage stamp.
+	const auto stamp = encode_stamp(event);
+	if (stamp.damage) {
+		result.macro = store.commit_footprint(stamp);
 		result.macro_radius = stamp.index_radius();
 		return result;
 	}
+	store.commit_footprint(stamp);
 	std::vector<MemoryDeltaStore::ChunkChange> changes;
-	const auto damage = damage_shape(event);
-	const auto &damage_bounds = damage.indirect_bounds;
-	const double shock = event.shock_radius;
-	const Bounds range{std::min(damage_bounds.left, -shock), std::max(damage_bounds.right, shock),
-			std::min(damage_bounds.top, -shock), std::max(damage_bounds.bottom, shock)};
+	const ContactOutline shape = stamp.outline();
 	const double scale = event.height / 50.0;
 	const double s = std::sin(event.yaw);
 	const double c = std::cos(event.yaw);
@@ -174,7 +93,7 @@ WorldCore::Impact WorldCore::settle(const ContactEvent &event, const GigantCityG
 	const double reach_z = std::hypot(a * s, b * c);
 	const double depth = (event.kind == SIT_DOWN ? 2.4 : 1.55) * scale;
 	GigantCityGenerator::BuildingQuery building_buckets(city);
-	visit_chunks(event.center, range, MAX_BUILDING_HALF, [&](ChunkCoord key) {
+	visit_chunks(event.center, shape, MAX_BUILDING_HALF, [&](ChunkCoord key) {
 		MemoryDeltaStore::ChunkChange change;
 		change.key = key;
 		const auto *snapshot = store.find(key);
@@ -210,12 +129,11 @@ WorldCore::Impact WorldCore::settle(const ContactEvent &event, const GigantCityG
 		}
 
 		for (const auto &building : building_buckets.buildings_at(key)) {
-			if (building_destroyed(key, building)) {
+			if (!building_overlaps(shape, event.center, building) || building_destroyed(key, building)) {
 				continue;
 			}
-			bool direct = false;
-			const double power = building_damage(event, damage, building, direct);
-			if (direct && scale == 1.0 && building.category == GigantCityGenerator::CAT_CBD) {
+			const double power = 138.0 * scale;
+			if (scale == 1.0 && building.category == GigantCityGenerator::CAT_CBD) {
 				result.blocked.push_back(building.id);
 				continue;
 			}
@@ -224,7 +142,7 @@ WorldCore::Impact WorldCore::settle(const ContactEvent &event, const GigantCityG
 			}
 			change.destroyed.push_back(building.id);
 			result.destroyed.push_back({key, building.id, {building.x, building.base_y, building.z},
-					building.width * building.depth * building.height, direct});
+					building.width * building.depth * building.height, true});
 		}
 		if (!change.heights.empty() || !change.destroyed.empty()) {
 			changes.push_back(std::move(change));
@@ -238,12 +156,9 @@ bool WorldCore::building_destroyed(ChunkCoord key, const GigantCityGenerator::Bu
 	if (store.is_destroyed(key, building.id)) {
 		return true;
 	}
-	constexpr double turn_per_unit = 6.2831853071795864769 / 65536.0;
 	for (const auto *stamp : store.macro_candidates(key)) {
-		const ContactEvent event{stamp->id, ContactKind(stamp->kind), {stamp->x(), 0.0, stamp->z()},
-			stamp->bearing * turn_per_unit, stamp->height, stamp->length, stamp->width, stamp->shock};
-		bool direct = false;
-		if (building_damage(event, damage_shape(event), building, direct) >= building.durability) {
+		if (138.0 * (stamp->height / 50.0) >= building.durability &&
+				building_overlaps(stamp->outline(), {stamp->x(), 0.0, stamp->z()}, building)) {
 			return true;
 		}
 	}
@@ -254,12 +169,13 @@ bool WorldCore::human_hit(const ContactEvent &event, WorldPoint feet, double rad
 	if (feet.y > event.center.y + 0.30 || feet.y < event.center.y - 1.8) {
 		return false;
 	}
-	const auto shape = outline(event, 0);
-	const Point p{feet.x - event.center.x, feet.z - event.center.z};
+	const ContactOutline contact(event.width, event.length, std::cos(event.yaw), std::sin(event.yaw));
+	const auto &shape = contact.vertices;
+	const ContactOutline::Point p{feet.x - event.center.x, feet.z - event.center.z};
 	bool inside = true;
 	for (size_t i = 0; i < shape.size(); ++i) {
-		const Point a = shape[i];
-		const Point b = shape[(i + 1) % shape.size()];
+		const ContactOutline::Point a = shape[i];
+		const ContactOutline::Point b = shape[(i + 1) % shape.size()];
 		const double x = b.x - a.x;
 		const double z = b.z - a.z;
 		const double px = p.x - a.x;
@@ -351,6 +267,10 @@ bool GigantWorldCore::submit_contact(int64_t p_kind, int64_t p_token, int64_t p_
 	impact["ruins"] = ruins;
 	impact["blocked"] = blocked;
 	impact["shock_radius_m"] = event.shock_radius;
+	impact["height_m"] = event.height;
+	impact["footprint_length_m"] = event.length;
+	impact["footprint_width_m"] = event.width;
+	impact["side"] = p_kind;
 	impact["shock_strength"] = listening ? event.height / 50.0 *
 			std::max(0.0, 1.0 - std::hypot(listener.x - event.center.x, listener.z - event.center.z) / event.shock_radius) : 0.0;
 	impacts.append(impact);
@@ -444,6 +364,26 @@ Dictionary GigantWorldCore::get_chunk_delta(int64_t p_cx, int64_t p_cz) const {
 	return out;
 }
 
+Dictionary GigantWorldCore::get_footprint(int64_t p_id) const {
+	Dictionary out;
+	const auto *stamp = core.store.footprint(uint64_t(p_id));
+	if (stamp == nullptr) {
+		return out;
+	}
+	out["chunk_x"] = stamp->chunk.x;
+	out["chunk_z"] = stamp->chunk.z;
+	out["offset_x_cm"] = stamp->offset_x_cm;
+	out["offset_z_cm"] = stamp->offset_z_cm;
+	out["yaw"] = stamp->yaw();
+	out["length_m"] = stamp->length;
+	out["width_m"] = stamp->width;
+	out["side"] = int64_t(stamp->kind);
+	out["height_m"] = stamp->height;
+	out["damage"] = stamp->damage;
+	out["shock_radius_m"] = stamp->shock;
+	return out;
+}
+
 std::pair<int32_t, double> GigantWorldCore::block_survivors(int64_t p_bx, int64_t p_bz) const {
 	if (city.is_null()) {
 		return {-1, 0.0};
@@ -517,6 +457,7 @@ Dictionary GigantWorldCore::get_stats() const {
 	out["dirty_chunks"] = int64_t(core.store.size());
 	out["macro_stamps"] = int64_t(core.store.macro_count());
 	out["macro_index_entries"] = int64_t(core.store.macro_index_entries());
+	out["footprints"] = int64_t(core.store.footprint_count());
 	out["destroyed"] = int64_t(destroyed_count);
 	out["blocked"] = int64_t(blocked_count);
 	out["sound_pending"] = int64_t(sound.pending());
@@ -530,6 +471,7 @@ void GigantWorldCore::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("submit_contact", "kind", "token", "tier", "cx", "cz", "offset", "yaw"), &GigantWorldCore::submit_contact);
 	ClassDB::bind_method(D_METHOD("contact_hits_human", "kind", "tier", "contact", "feet", "radius"), &GigantWorldCore::contact_hits_human);
 	ClassDB::bind_method(D_METHOD("is_destroyed", "cx", "cz", "id"), &GigantWorldCore::is_destroyed);
+	ClassDB::bind_method(D_METHOD("get_footprint", "id"), &GigantWorldCore::get_footprint);
 	ClassDB::bind_method(D_METHOD("get_chunk_delta", "cx", "cz"), &GigantWorldCore::get_chunk_delta);
 	ClassDB::bind_method(D_METHOD("height_delta", "wx", "wz"), &GigantWorldCore::height_delta);
 	ClassDB::bind_method(D_METHOD("get_stats"), &GigantWorldCore::get_stats);

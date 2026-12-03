@@ -100,11 +100,16 @@ R32F VTF 顶点位移，验证 H2；排期与实施见 [ADR-14](docs/adr/ADR-14-
 
 **ADR-20 跨尺度实现**开放 6,400–51,200 m，接入巨人涉水、双端无雾地平线、城市 LOD、宏观破坏印章与降档恢复。1.8 m 人类近域继续使用精细模拟和三维建筑。人口层级与 102,400 m+ 为扩展预留。[ADR-20 主决策](docs/adr/ADR-20-multiscale-world-representation.md)
 
+**阶段 4 第二步**加入巨人第一人称、物理插值相机、400 m 调色板 LOD2、四套程序化废墟、全尺度矢量脚印及按尺度切换的冲击波和声景。双端实拍命令见[阶段 4 表现层附录](docs/adr/ADR-20-stage4-presentation.md#验证入口)。
+
+**阶段 5 第一步**开放 102,400 m，加入归一化前景相机、专用正交剪影、区域城市图与宏观海陆云层。跨档道路、脚印与近域重建的验收入口见[阶段 5 实施附录](docs/adr/ADR-20-stage5-extreme-presentation.md#验证入口)。
+
 阶段 4 的破坏与跨尺度验收入口如下。
 
 ```bash
 godot --headless --path . --fixed-fps 60 --script res://tests/stage4/gigant_world_destruction_test.gd
 godot --headless --path . --fixed-fps 60 --script res://tests/stage4/gigant_multiscale_test.gd -- --whitebox
+godot --headless --path . --fixed-fps 60 --script res://tests/stage4/gigant_presentation_test.gd -- --whitebox
 ```
 
 | 组件 | 版本基线 |

@@ -146,6 +146,10 @@ void GigantCityGenerator::_city_anchor(int64_t p_l1_x, int64_t p_l1_z, CityAncho
 	h = mix64(h, (uint64_t)p_l1_x);
 	h = mix64(h, (uint64_t)p_l1_z);
 	const double roll = h01(h);
+	// Even a shallow bank cannot admit this roll; skip terrain sampling.
+	if (roll >= ANCHOR_P_BASE + ANCHOR_P_SHALLOW_BONUS) {
+		return;
+	}
 
 	// 抖动：±5632 m（8192 − R_max=2560 → 城市完整落于本 L1 格内）。
 	const int64_t jx = (int64_t)std::floor(h01(mix64(h, LBL_JITTER_X)) * (2.0 * ANCHOR_JITTER_MAX_M))
@@ -168,6 +172,12 @@ void GigantCityGenerator::_city_anchor(int64_t p_l1_x, int64_t p_l1_z, CityAncho
 		return; // 本 L1 格无城市（密度自然稀疏化）
 	}
 
+	// 远域山脊避让。
+	const double ridge = _layer_at((double)ax, (double)az, "ridge");
+	if (ridge >= ANCHOR_RIDGE_REJECT_M) {
+		return;
+	}
+
 	// 过陡山坡禁城：中心 ±128 m 四方向最大坡度。
 	const double hc = _height_at((double)ax, (double)az);
 	double max_grade = 0.0;
@@ -180,12 +190,6 @@ void GigantCityGenerator::_city_anchor(int64_t p_l1_x, int64_t p_l1_z, CityAncho
 		}
 	}
 	if (max_grade > ANCHOR_MAX_GRADE) {
-		return;
-	}
-
-	// 远域山脊避让。
-	const double ridge = _layer_at((double)ax, (double)az, "ridge");
-	if (ridge >= ANCHOR_RIDGE_REJECT_M) {
 		return;
 	}
 
@@ -484,6 +488,19 @@ Dictionary GigantCityGenerator::generate_chunk(int64_t p_chunk_x, int64_t p_chun
 	return _generate_chunk(p_chunk_x, p_chunk_z, nullptr);
 }
 
+const GigantCityGenerator::CityAnchor &GigantCityGenerator::SurfaceQuery::anchor_for(gigant::ChunkCoord p_cell) {
+	const auto existing = anchors.find(p_cell);
+	if (existing != anchors.end()) {
+		return existing->second;
+	}
+	if (anchors.size() >= 32768) {
+		anchors.clear();
+	}
+	auto &anchor = anchors[p_cell];
+	city._city_anchor(p_cell.x, p_cell.z, anchor);
+	return anchor;
+}
+
 std::pair<double, double> GigantCityGenerator::SurfaceQuery::sample(int64_t p_wx, int64_t p_wz, int64_t p_spacing) {
 	const gigant::ChunkCoord key{floor_div_i64(p_wx, L1_CELL_M), floor_div_i64(p_wz, L1_CELL_M)};
 	auto it = regions.find(key);
@@ -492,7 +509,16 @@ std::pair<double, double> GigantCityGenerator::SurfaceQuery::sample(int64_t p_wx
 			regions.clear();
 		}
 		auto &region = regions[key];
-		city._gather_cities(key.x * (L1_CELL_M / CHUNK_M), key.z * (L1_CELL_M / CHUNK_M), region.cities);
+		// Adjacent regions repeatedly ask for the same nine deterministic anchors.
+		// Cache empty anchors too so coarse rings do not resample barren terrain.
+		for (int64_t dz = -1; dz <= 1; ++dz) {
+			for (int64_t dx = -1; dx <= 1; ++dx) {
+				const auto &anchor = anchor_for({key.x + dx, key.z + dz});
+				if (anchor.radius > 0.0) {
+					region.cities.push_back(anchor);
+				}
+			}
+		}
 		for (size_t i = 0; i < region.cities.size(); ++i) {
 			for (size_t j = i + 1; j < region.cities.size(); ++j) {
 				Corridor corridor;
@@ -509,49 +535,130 @@ std::pair<double, double> GigantCityGenerator::SurfaceQuery::sample(int64_t p_wx
 	const double half = p_spacing * 0.5;
 	double urban = 0.0;
 	for (const auto &anchor : region.cities) {
-		const double x = std::clamp(double(anchor.ax), wx - half, wx + half);
-		const double z = std::clamp(double(anchor.az), wz - half, wz + half);
-		const double r = city._r_eff(anchor, x, z);
-		const double detail = std::clamp(2.5 * anchor.radius / p_spacing, 0.20, 1.0);
-		urban = std::max(urban, std::clamp((1.0 - r) * 12.0, 0.0, 1.0) * detail);
+		const double dx = std::abs(double(anchor.ax) - wx);
+		const double dz = std::abs(double(anchor.az) - wz);
+		if (std::max(dx, dz) > anchor.radius * 1.3 + half) {
+			continue;
+		}
+		if (p_spacing <= 512) {
+			// Four subcell areas. At fine scales the same district envelope also
+			// underlies the street-block proxies.
+			double coverage = 0.0;
+			for (double oz : {-half * 0.5, half * 0.5}) {
+				for (double ox : {-half * 0.5, half * 0.5}) {
+					const double r = city._r_eff(anchor, wx + ox, wz + oz);
+					coverage += std::clamp((1.0 - r) * 4.0, 0.0, 1.0);
+				}
+			}
+			urban = std::max(urban, coverage * 0.25);
+		} else {
+			// Box-filter a separable envelope for anchors smaller than the texel.
+			// Treat a city on a boundary as two partial texels, never a duplicate.
+			const double radius = anchor.radius * 0.8;
+			const auto overlap = [&](double distance) {
+				return std::clamp(std::min(half, distance + radius) -
+						std::max(-half, distance - radius), 0.0, p_spacing * 1.0) / p_spacing;
+			};
+			const double coverage = overlap(dx) * overlap(dz);
+			urban = std::min(1.0, urban + std::pow(coverage, 0.65));
+		}
 	}
 	double road = 0.0;
-	if (p_spacing <= 16) {
+	if (p_spacing <= 8) {
 		road = city._surface_weight(region.cities, region.corridors, wx, wz);
 	} else {
-		// Rasterize the actual corridor segments against the texel footprint,
-		// with a visibility floor for trunk routes smaller than a texel.
 		for (const auto &corridor : region.corridors) {
 			const double d = city._corridor_dist(corridor, wx, wz);
-			const double width = half + CORRIDOR_HALF_M;
-			const double visibility = std::clamp(128.0 / p_spacing, 0.42, 1.0);
-			road = std::max(road, road_falloff(d, width, CORRIDOR_FALLOFF_M + half * 0.4) * visibility);
+			const double width = half * 0.38 + CORRIDOR_HALF_M;
+			const double visibility = std::clamp(96.0 / p_spacing, 0.06, 1.0);
+			road = std::max(road, road_falloff(d, width, CORRIDOR_FALLOFF_M + half * 0.8) * visibility);
 		}
 		if (p_spacing < BLOCK_M && urban > 0.0) {
 			const double offset = p_spacing * 0.25;
+			double coverage = 0.0;
 			for (double dz : {-offset, offset}) {
 				for (double dx : {-offset, offset}) {
-					road = std::max(road, 0.72 * city._surface_weight(region.cities, region.corridors, wx + dx, wz + dz));
+					coverage += city._surface_weight(region.cities, region.corridors, wx + dx, wz + dz);
 				}
 			}
-		} else if (urban > 0.0 && p_spacing <= 2048) {
-			// Retain segments of the city grid on the coarser arterial cadence.
-			// The underlying segment must exist in the same district layout.
-			constexpr int64_t ARTERIAL_M = 4 * BLOCK_M;
-			const int64_t bx = floor_div_i64(p_wx, BLOCK_M);
-			const int64_t bz = floor_div_i64(p_wz, BLOCK_M);
-			const int64_t ax = floor_div_i64(p_wx + ARTERIAL_M / 2, ARTERIAL_M) * (ARTERIAL_M / BLOCK_M);
-			const int64_t az = floor_div_i64(p_wz + ARTERIAL_M / 2, ARTERIAL_M) * (ARTERIAL_M / BLOCK_M);
-			const double width = half * 0.50 + ROAD_HALF_M;
-			if (city._street_segment_exists(region.cities, ax - 1, bz, ax, bz)) {
-				road = std::max(road, 0.65 * road_falloff(std::abs(wx - ax * BLOCK_M), width, half * 0.20));
-			}
-			if (city._street_segment_exists(region.cities, bx, az - 1, bx, az)) {
-				road = std::max(road, 0.65 * road_falloff(std::abs(wz - az * BLOCK_M), width, half * 0.20));
-			}
+			road = std::max(road, coverage * 0.25);
 		}
 	}
 	return {road, urban};
+}
+
+PackedByteArray GigantCityGenerator::SurfaceQuery::rasterize(int64_t p_min_x, int64_t p_min_z,
+		int p_size, int p_spacing) const {
+	PackedByteArray image;
+	image.resize(int64_t(p_size) * p_size * 2);
+	image.fill(0);
+	uint8_t *pixels = image.ptrw();
+	const auto paint = [&](double x0, double z0, double x1, double z1, int channel, auto coverage) {
+		const int left = std::max(0, int(std::floor((x0 - p_min_x) / p_spacing)));
+		const int top = std::max(0, int(std::floor((z0 - p_min_z) / p_spacing)));
+		const int right = std::min(p_size, int(std::ceil((x1 - p_min_x) / p_spacing)));
+		const int bottom = std::min(p_size, int(std::ceil((z1 - p_min_z) / p_spacing)));
+		for (int z = top; z < bottom; ++z) {
+			for (int x = left; x < right; ++x) {
+				const double wx = p_min_x + (x + 0.5) * p_spacing;
+				const double wz = p_min_z + (z + 0.5) * p_spacing;
+				const uint8_t value = uint8_t(std::lround(255.0 * coverage(wx, wz)));
+				uint8_t &pixel = pixels[2 * (z * p_size + x) + channel];
+				pixel = std::max(pixel, value);
+			}
+		}
+	};
+
+	// The one-cell anchor margin includes any corridor crossing the window.
+	const int64_t first_x = floor_div_i64(p_min_x, L1_CELL_M) - 1;
+	const int64_t first_z = floor_div_i64(p_min_z, L1_CELL_M) - 1;
+	const int64_t last_x = floor_div_i64(p_min_x + int64_t(p_size) * p_spacing, L1_CELL_M) + 1;
+	const int64_t last_z = floor_div_i64(p_min_z + int64_t(p_size) * p_spacing, L1_CELL_M) + 1;
+	std::unordered_map<gigant::ChunkCoord, CityAnchor, gigant::ChunkHash> anchors;
+	for (int64_t z = first_z; z <= last_z; ++z) {
+		for (int64_t x = first_x; x <= last_x; ++x) {
+			CityAnchor anchor;
+			city._city_anchor(x, z, anchor);
+			if (anchor.radius <= 0.0) {
+				continue;
+			}
+			anchors.emplace(gigant::ChunkCoord{x, z}, anchor);
+			const double extent = anchor.radius * 1.35 + p_spacing;
+			paint(anchor.ax - extent, anchor.az - extent, anchor.ax + extent, anchor.az + extent, 1,
+					[&](double wx, double wz) {
+						double sum = 0.0;
+						const double sub = 0.25 * p_spacing;
+						for (double dz : {-sub, sub}) {
+							for (double dx : {-sub, sub}) {
+								sum += std::clamp((1.0 - city._r_eff(anchor, wx + dx, wz + dz)) * 5.0, 0.0, 1.0);
+							}
+						}
+						return sum * 0.25;
+					});
+		}
+	}
+	const double outer_width = p_spacing * 0.98;
+	for (const auto &[cell, anchor] : anchors) {
+		// Match the original L1 row order and the existing L-shaped corridor.
+		for (const auto delta : {gigant::ChunkCoord{1, 0}, {-1, 1}, {0, 1}, {1, 1}}) {
+			const auto other = anchors.find({cell.x + delta.x, cell.z + delta.z});
+			Corridor corridor;
+			if (other == anchors.end() || !city._corridor_between(anchor, other->second, corridor)) {
+				continue;
+			}
+			const auto draw_segment = [&](double ax, double az, double bx, double bz) {
+				paint(std::min(ax, bx) - outer_width, std::min(az, bz) - outer_width,
+						std::max(ax, bx) + outer_width, std::max(az, bz) + outer_width, 0,
+						[&](double wx, double wz) {
+							const double distance = city._corridor_dist(corridor, wx, wz);
+							return road_falloff(distance, p_spacing * 0.06, p_spacing * 0.90);
+						});
+			};
+			draw_segment(anchor.ax, anchor.az, corridor.corner_x, corridor.corner_z);
+			draw_segment(corridor.corner_x, corridor.corner_z, other->second.ax, other->second.az);
+		}
+	}
+	return image;
 }
 
 std::vector<GigantCityGenerator::Building> GigantCityGenerator::BuildingQuery::buildings_at(gigant::ChunkCoord p_chunk) {
@@ -715,8 +822,9 @@ Dictionary GigantCityGenerator::_generate_chunk(int64_t p_chunk_x, int64_t p_chu
 				if (lwxc >= ox && lwxc < ox + (double)CHUNK_M
 						&& lwzc >= oz && lwzc < oz + (double)CHUNK_M) {
 					if (p_buildings_only) {
+						const bool quarter_turn = orient_deg % 180 != 0;
 						p_buildings_only->push_back({uint64_t(building_id), lwxc, lwzc,
-								sw, sd, height_m, block_base_h,
+								quarter_turn ? sd : sw, quarter_turn ? sw : sd, height_m, block_base_h,
 								durability, category, floors});
 						continue;
 					}

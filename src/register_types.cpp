@@ -8,6 +8,8 @@
 #include "gigant_city_renderer.h"
 #include "gigant_clipmap.h"
 #include "gigant_foot_ik.h"
+#include "gigant_footprint_renderer.h"
+#include "gigant_impact_effects.h"
 #include "gigant_giant.h"
 #include "gigant_grid.h"
 #include "gigant_input.h"
@@ -15,6 +17,7 @@
 #include "gigant_noise.h"
 #include "gigant_origin.h"
 #include "gigant_profile.h"
+#include "gigant_soundscape.h"
 #include "gigant_stream.h"
 #include "gigant_terrain.h"
 #include "gigant_terrain_height.h"
@@ -56,6 +59,10 @@ void initialize_gigant_module(ModuleInitializationLevel p_level) {
 	GDREGISTER_CLASS(GigantWorldCore);
 	GDREGISTER_CLASS(GigantGiantSimulation);
 	GDREGISTER_CLASS(GigantFootIK);
+	// 阶段 4 第二步（ADR-20 表现层附录）：全尺度矢量脚印。
+	GDREGISTER_CLASS(GigantFootprintRenderer);
+	GDREGISTER_CLASS(GigantImpactEffects);
+	GDREGISTER_CLASS(GigantSoundscape);
 }
 
 void uninitialize_gigant_module(ModuleInitializationLevel p_level) {

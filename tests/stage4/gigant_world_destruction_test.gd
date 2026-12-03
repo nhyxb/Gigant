@@ -35,6 +35,7 @@ func _run() -> void:
 	_expect(quality.load_from_file("res://data/profiles/gigant_profile_android.json"), "Android baseline")
 	_check_extended_tiers()
 	_check_sound()
+	await _check_contact_scope()
 	await _check_streaming_and_destruction()
 	await _check_physics()
 	await _check_live_hooks()
@@ -157,6 +158,50 @@ func _find_buildings() -> Dictionary:
 	return {}
 
 
+func _check_contact_scope() -> void:
+	var fixtures := _find_buildings()
+	_expect(not fixtures.is_empty(), "building fixture for isolated contact scopes")
+	if fixtures.is_empty():
+		return
+	var home: Dictionary = fixtures.home
+	# The centre is inside audio range, while the building's nearest edge
+	# is beyond the shoe and inside the much wider seating outline.
+	for tier in [3, 4]:
+		var profile := GigantGiantSimulation.get_profile(tier)
+		var side_m := maxf(float(home.size_w), float(home.size_d)) * 0.5
+		var wx := float(home.pos_wx) - side_m - float(profile.foot_width_m) * 0.5 - 4.0
+		var wz := float(home.pos_wz)
+		var core := _authority()
+		var listener := _coordinate(home.pos_wx, home.pos_wz)
+		core.set_listener(listener.chunk_x, listener.chunk_z, listener.offset)
+		var terrain := GigantTerrain.new()
+		root.add_child(terrain)
+		terrain.setup(SEED, TERRAIN_SHADER, height, 2, 0, 0, Vector3(wx, 0, wz))
+		terrain.set_world_core(core)
+		_submit(core, LEFT if tier == 3 else RIGHT, 81 + tier, tier, wx, wz, 0.0)
+		var step := core.drain_impacts()
+		terrain.apply_crater_changes(step)
+		terrain.flush_surface_control()
+		var centre := Vector2i(roundi(wx), roundi(wz))
+		var outside := centre + Vector2i(ceili(float(profile.foot_width_m) * 0.5) + 3, 0)
+		var under_sole := terrain.read_surface_slot(0, GigantTerrain.slot_index(centre.x), GigantTerrain.slot_index(centre.y))
+		var outside_sole := terrain.read_surface_slot(0, GigantTerrain.slot_index(outside.x), GigantTerrain.slot_index(outside.y))
+		_expect(float(step[0].shock_strength) > 0.0 and not core.is_destroyed(home.chunk_x, home.chunk_z, home.id),
+				"tier %d shock reaches the listener and leaves the out-of-step building intact" % tier)
+		_expect(under_sole.a >= 0.55 and outside_sole.a == 0.0,
+				"tier %d visible dirt stays inside its contact polygon" % tier)
+
+		_submit(core, SEAT, 91 + tier, tier, wx, wz, 0.0)
+		var seat := core.drain_impacts()
+		terrain.apply_crater_changes(seat)
+		terrain.flush_surface_control()
+		var under_seat := terrain.read_surface_slot(0, GigantTerrain.slot_index(outside.x), GigantTerrain.slot_index(outside.y))
+		_expect(under_seat.a > 0.0 and core.is_destroyed(home.chunk_x, home.chunk_z, home.id),
+				"tier %d the same location is covered by the actual seat press" % tier)
+		terrain.queue_free()
+		await process_frame
+
+
 func _renderer(core: GigantWorldCore) -> GigantCityRenderer:
 	var renderer := GigantCityRenderer.new()
 	root.add_child(renderer)
@@ -207,11 +252,8 @@ func _check_streaming_and_destruction() -> void:
 	_expect(state.simulation == GigantGiantSimulation.S2 and state.simulation_ticks == 22 and not distant.is_empty(),
 			"real 4 Hz S2 contact processing with no streamed tiles")
 	var slots: Array = []
-	var audible_site := {}
 	for impact: Dictionary in distant:
 		slots.append_array(impact.ruins)
-		if impact.ruins.size() > 2:
-			audible_site = impact
 	_expect(not slots.is_empty() and core.get_stats().sound_pending == 0 and core.get_stats().sound_range_drops > 0,
 			"remote steps persist building destruction while their sounds degrade")
 	if slots.is_empty():
@@ -282,22 +324,24 @@ func _check_streaming_and_destruction() -> void:
 	terrain.queue_free()
 	await process_frame
 
-	_expect(not audible_site.is_empty(), "a remote step destroys multiple buildings")
-	if not audible_site.is_empty():
-		var audible := _authority()
-		var at: Vector3 = audible_site.offset
-		audible.set_listener(audible_site.chunk_x, audible_site.chunk_z, at)
-		_expect(audible.submit_contact(audible_site.kind, 1, 3, audible_site.chunk_x, audible_site.chunk_z, at, audible_site.yaw), "same site audible")
-		var local_impact: Dictionary = audible.drain_impacts()[0]
-		var groups := 0
-		var counts := 0
-		for trigger: Dictionary in audible.advance_sound(2.0):
-			if trigger.kind >= 2:
-				groups += 1
-				counts += trigger.buildings
-				_expect(trigger.weight > 0.0 and trigger.contact_id == local_impact.id, "positive weighted collapse tracks contact")
-		_expect(counts == local_impact.ruins.size() and counts > 2 and groups >= 1 and groups <= 2, "all collapsed buildings account for one or two audio triggers")
-		print("[stage4] local collapsed=", counts, " audio groups=", groups)
+	# Keep the sound batching check on a deliberately dense seated footprint.
+	# A walking footprint is now allowed to touch just one building at a time.
+	var audible := _authority()
+	var at := _coordinate(anchor.anchor_wx, anchor.anchor_wz)
+	audible.set_listener(at.chunk_x, at.chunk_z, at.offset)
+	_expect(audible.submit_contact(SEAT, 1, 3, at.chunk_x, at.chunk_z, at.offset, 0.0),
+			"seated footprint at the city centre")
+	var local_impact: Dictionary = audible.drain_impacts()[0]
+	var groups := 0
+	var counts := 0
+	for trigger: Dictionary in audible.advance_sound(2.0):
+		if trigger.kind >= 2:
+			groups += 1
+			counts += trigger.buildings
+			_expect(trigger.weight > 0.0 and trigger.contact_id == local_impact.id, "positive weighted collapse tracks contact")
+	_expect(counts == local_impact.ruins.size() and counts > 2 and groups >= 1 and groups <= 2,
+			"all collapsed buildings account for one or two audio triggers")
+	print("[stage4] local collapsed=", counts, " audio groups=", groups)
 	var seat_event: Dictionary = {}
 	for tick in 256:
 		var previous: Dictionary = giant.get_state()

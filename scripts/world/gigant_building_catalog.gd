@@ -31,6 +31,14 @@ const IRON_UV := Vector2(0.9375, 0.375)
 const WHITE_UV := Vector2(0.0625, 0.625)
 const SKIN_SHADE_UV := Vector2(0.0625, 0.875)
 const KON_DARK_UV := Vector2(0.1875, 0.875)
+const BUILDING_PALETTE_COLORS := {
+	SLATE_PALETTE_UV: Color("#5e5b57"), CREAM_UV: Color("#d8c4a0"), TEAL_UV: Color("#567b7b"),
+	OCHRE_UV: Color("#bb8959"), BROWN_UV: Color("#805b43"), COFFEE_UV: Color("#52433d"),
+	WOOD_UV: Color("#aa785a"), RED_UV: Color("#a45142"), METAL_UV: Color("#839097"),
+	INDIGO_UV: Color("#4c5d70"), SKIN_UV: Color("#d8a78b"), STONE_UV: Color("#8d8580"),
+	IRON_UV: Color("#605f63"), WHITE_UV: Color("#e2dcd0"), SKIN_SHADE_UV: Color("#a87b6b"),
+	KON_DARK_UV: Color("#454956"),
+}
 const MOBILE_HEAVY_IDS := [
 	"tb_mansion_10f_01",
 	"tb_danchi_5f_01",
@@ -265,6 +273,7 @@ static func load_and_register(
 		var lod0_mesh: ArrayMesh = null
 		var lod1_mesh: ArrayMesh = null
 		var lod2_mesh: ArrayMesh = null
+		var palette_lod2: ArrayMesh = null
 		var nat_size: Vector3 = spec["size"]
 
 		if use_external:
@@ -301,6 +310,9 @@ static func load_and_register(
 				if is_mobile or lod2_mesh == null:
 					lod2_mesh = _build_styled_japanese_lod2(bid, nat_size, shared_palette_mat)
 					styled_lod2_count += 1
+				else:
+					palette_lod2 = _build_styled_japanese_lod2(bid, nat_size, shared_palette_mat)
+					styled_lod2_count += 1
 			if lod0_mesh != null and i < 5:
 				aabb_samples[bid] = {
 					"natural_size": nat_size,
@@ -320,7 +332,8 @@ static func load_and_register(
 			var wb_col: Color = spec["color"]
 			lod0_mesh = _build_whitebox_mesh(nat_size, wb_col, true, shared_whitebox_mat)
 			lod1_mesh = _build_whitebox_mesh(nat_size, wb_col, false, shared_whitebox_mat)
-			lod2_mesh = null
+			lod2_mesh = _build_styled_japanese_lod2(bid, nat_size, shared_whitebox_mat)
+			styled_lod2_count += 1
 			lod0_count += 1
 			lod1_count += 1
 			if i < 5 and not aabb_samples.has(bid):
@@ -340,12 +353,15 @@ static func load_and_register(
 				lod0_mesh,
 				lod1_mesh,
 				lod2_mesh,
-				arch_cap)
+				arch_cap,
+				palette_lod2)
 		loaded_ids.append(bid)
 
 	# 共享远景与桥梁占位池（零外部依赖，单材质低面数）。
 	var s0_far_mesh := _build_s0_far_unit_mesh()
 	var s1_proxy_mesh := _build_s1_proxy_unit_mesh()
+	var s1_proxy_mat := ShaderMaterial.new()
+	s1_proxy_mat.shader = preload("res://assets/shaders/gigant_city_proxy.gdshader")
 	var bridge_mesh := _build_bridge_mesh()
 	var bridge_mat := StandardMaterial3D.new()
 	bridge_mat.vertex_color_use_as_albedo = true
@@ -358,8 +374,14 @@ static func load_and_register(
 	var s1_proxy_cap := 4096 if is_mobile else 16384
 	renderer.setup_shared_pools(
 			s0_far_mesh, shared_whitebox_mat, s0_far_cap,
-			s1_proxy_mesh, shared_whitebox_mat, s1_proxy_cap,
+			s1_proxy_mesh, s1_proxy_mat, s1_proxy_cap,
 			bridge_mesh, bridge_mat, 1024)
+
+	# 4 套程序化废墟堆：几何同时携带调色板 UV 与顶点色，有外部调色板时复用城市
+	# 共享调色板材质，否则使用白模材质（ADR-20 表现层附录 §3）。
+	var ruin_material: StandardMaterial3D = shared_palette_mat if shared_palette_mat != null else shared_whitebox_mat
+	var ruin_sets := _build_ruin_meshes()
+	var ruin_ok := renderer.setup_ruin_pools(ruin_sets, ruin_material, s0_far_cap)
 
 	return {
 		"mode": "external" if use_external else "whitebox",
@@ -369,10 +391,12 @@ static func load_and_register(
 		"shared_material_count": 2 if use_external else 1,
 		"shared_palette_mat": shared_palette_mat,
 		"shared_whitebox_mat": shared_whitebox_mat,
+		"s1_proxy_mat": s1_proxy_mat,
 		"lod0_count": lod0_count,
 		"lod1_count": lod1_count,
 		"lod2_count": lod2_count,
 		"styled_lod2_count": styled_lod2_count,
+		"ruin_set_count": ruin_sets.size() if ruin_ok else 0,
 		"foundation_depth_m": FOUNDATION_DEPTH_M,
 		"aabb_samples": aabb_samples,
 	}
@@ -742,6 +766,11 @@ static func _build_styled_japanese_lod2(
 	arrays[Mesh.ARRAY_NORMAL] = op.norms
 	arrays[Mesh.ARRAY_TEX_UV] = op.uvs
 	arrays[Mesh.ARRAY_INDEX] = op.idx
+	if mat.albedo_texture == null:
+		var colors := PackedColorArray()
+		for uv in op.uvs:
+			colors.append(BUILDING_PALETTE_COLORS[uv])
+		arrays[Mesh.ARRAY_COLOR] = colors
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	mesh.surface_set_material(0, mat)
@@ -833,6 +862,167 @@ static func _build_s1_proxy_unit_mesh() -> ArrayMesh:
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	return mesh
+
+
+## 4 套通用废墟堆（单位立方：x/z ∈ [-0.5, 0.5]，y ∈ [0, 1]，底部带下沉裙边）。
+## 每个面同时写入调色板 UV 与顶点色，调色板材质与白模材质共用同一几何。
+const RUIN_TONE := {
+	"concrete": [CREAM_UV, Color(0.70, 0.68, 0.64)],
+	"slate": [SLATE_PALETTE_UV, Color(0.31, 0.30, 0.29)],
+	"stone": [STONE_UV, Color(0.50, 0.48, 0.45)],
+	"brick": [RED_UV, Color(0.53, 0.25, 0.19)],
+	"wood": [WOOD_UV, Color(0.45, 0.33, 0.22)],
+	"rust": [BROWN_UV, Color(0.44, 0.25, 0.14)],
+	"iron": [IRON_UV, Color(0.30, 0.31, 0.33)],
+}
+
+
+static func _build_ruin_meshes() -> Array[ArrayMesh]:
+	# 每套是一组带偏航 / 倾斜的块体与瓦砾锥：坍塌楼板斜坡、断裂墙体残段、瓦砾锥、带梁柱的废墟墩。
+	var sets: Array = [
+		[
+			["concrete", Vector3(-0.06, 0.10, 0.02), Vector3(0.86, 0.20, 0.82), 0.12, 0.0],
+			["concrete", Vector3(0.10, 0.52, -0.06), Vector3(0.62, 0.10, 0.60), -0.35, 0.90],
+			["brick", Vector3(-0.28, 0.42, -0.27), Vector3(0.34, 0.84, 0.08), 0.12, 0.0],
+			["concrete", Vector3(0.31, 0.22, 0.27), Vector3(0.08, 0.44, 0.30), -0.20, 0.0],
+			["rust", Vector3(0.02, 0.15, 0.25), Vector3(0.60, 0.05, 0.05), 0.80, 0.0],
+		],
+		[
+			["concrete", Vector3(-0.20, 0.40, -0.31), Vector3(0.46, 0.80, 0.08), 0.0, 0.0],
+			["brick", Vector3(-0.42, 0.28, -0.08), Vector3(0.08, 0.56, 0.38), 0.0, 0.0],
+			["wood", Vector3(0.27, 0.31, 0.25), Vector3(0.36, 0.62, 0.08), 0.35, 0.0],
+			["concrete", Vector3(0.16, 0.10, -0.02), Vector3(0.52, 0.14, 0.50), -0.30, 0.0],
+			["rust", Vector3(-0.02, 0.10, 0.26), Vector3(0.66, 0.05, 0.05), 0.95, 0.0],
+			["iron", Vector3(0.04, 0.16, -0.30), Vector3(0.50, 0.05, 0.05), -0.55, 0.0],
+		],
+		[
+			["concrete", Vector3(-0.22, 0.09, 0.12), Vector3(0.50, 0.14, 0.56), 0.20, 0.0],
+			["concrete", Vector3(-0.31, 0.30, 0.31), Vector3(0.09, 0.60, 0.09), 0.0, 0.0],
+			["brick", Vector3(0.34, 0.14, -0.30), Vector3(0.10, 0.28, 0.30), 0.50, 0.0],
+		],
+		[
+			["concrete", Vector3(0.0, 0.08, 0.0), Vector3(0.92, 0.16, 0.92), 0.0, 0.0],
+			["iron", Vector3(-0.27, 0.38, -0.23), Vector3(0.09, 0.76, 0.09), 0.0, 0.0],
+			["concrete", Vector3(0.27, 0.33, -0.23), Vector3(0.09, 0.66, 0.09), 0.0, 0.0],
+			["concrete", Vector3(-0.27, 0.30, 0.25), Vector3(0.09, 0.60, 0.09), 0.0, 0.0],
+			["iron", Vector3(0.27, 0.42, 0.25), Vector3(0.09, 0.84, 0.09), 0.0, 0.0],
+			["rust", Vector3(0.0, 0.56, 0.01), Vector3(0.64, 0.06, 0.07), 0.50, 0.0],
+			["iron", Vector3(0.0, 0.71, 0.03), Vector3(0.52, 0.05, 0.06), -0.70, 0.0],
+		],
+	]
+	# 每套追加的瓦砾锥：中心、半径、锥高。
+	var heaps := [
+		[Vector3(0.17, 0.16, 0.21), 0.25, 0.44, "stone"],
+		[Vector3(-0.05, 0.16, 0.24), 0.22, 0.36, "slate"],
+		[Vector3(0.12, 0.12, -0.11), 0.33, 0.82, "slate"],
+		[Vector3(-0.13, 0.14, -0.17), 0.24, 0.42, "stone"],
+	]
+	var more_heaps := [
+		[],
+		[],
+		[[Vector3(-0.20, 0.12, -0.27), 0.19, 0.46, "brick"], [Vector3(0.24, 0.12, 0.29), 0.17, 0.40, "stone"]],
+		[[Vector3(0.15, 0.14, 0.30), 0.15, 0.30, "brick"]],
+	]
+	var meshes: Array[ArrayMesh] = []
+	for variant in sets.size():
+		var buf := MeshBuf.new()
+		# 断裂的底板向下延伸，坐在坑底或斜坡上时不悬空。
+		_append_ruin_box(buf, Vector3(0.04, -0.42, -0.03), Vector3(0.74, 0.84, 0.70), -0.18, 0.0, "slate")
+		for piece: Array in sets[variant]:
+			_append_ruin_box(buf, piece[1], piece[2], piece[3], piece[4], piece[0])
+		var pile: Array = heaps[variant]
+		_append_ruin_heap(buf, pile[0], pile[1], pile[2], pile[3])
+		for extra: Array in more_heaps[variant]:
+			_append_ruin_heap(buf, extra[0], extra[1], extra[2], extra[3])
+		var arrays := []
+		arrays.resize(Mesh.ARRAY_MAX)
+		arrays[Mesh.ARRAY_VERTEX] = buf.verts
+		arrays[Mesh.ARRAY_NORMAL] = buf.norms
+		arrays[Mesh.ARRAY_TEX_UV] = buf.uvs
+		arrays[Mesh.ARRAY_COLOR] = buf.cols
+		arrays[Mesh.ARRAY_INDEX] = buf.idx
+		var mesh := ArrayMesh.new()
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+		meshes.append(mesh)
+	return meshes
+
+
+static func _ruin_shade(normal: Vector3, tone: String) -> Color:
+	var base: Color = RUIN_TONE[tone][1]
+	var shade := 0.95
+	if normal.y > 0.5:
+		shade = 1.0
+	elif normal.y < -0.5:
+		shade = 0.70
+	elif absf(normal.x) > 0.5:
+		shade = 0.86
+	return Color(base.r * shade, base.g * shade, base.b * shade, base.a)
+
+
+## 带偏航（绕 Y）与倾斜（绕自身 X）的块体。
+static func _append_ruin_box(buf: MeshBuf, center: Vector3, size: Vector3, yaw: float, tilt: float, tone: String) -> void:
+	var basis := Basis(Vector3.UP, yaw) * Basis(Vector3.RIGHT, tilt)
+	var half := size * 0.5
+	var uv: Vector2 = RUIN_TONE[tone][0]
+	var faces := [
+		[Vector3(-1, -1, 1), Vector3(1, -1, 1), Vector3(1, 1, 1), Vector3(-1, 1, 1), Vector3(0, 0, 1)],
+		[Vector3(1, -1, -1), Vector3(-1, -1, -1), Vector3(-1, 1, -1), Vector3(1, 1, -1), Vector3(0, 0, -1)],
+		[Vector3(1, -1, 1), Vector3(1, -1, -1), Vector3(1, 1, -1), Vector3(1, 1, 1), Vector3(1, 0, 0)],
+		[Vector3(-1, -1, -1), Vector3(-1, -1, 1), Vector3(-1, 1, 1), Vector3(-1, 1, -1), Vector3(-1, 0, 0)],
+		[Vector3(-1, 1, 1), Vector3(1, 1, 1), Vector3(1, 1, -1), Vector3(-1, 1, -1), Vector3(0, 1, 0)],
+		[Vector3(-1, -1, -1), Vector3(1, -1, -1), Vector3(1, -1, 1), Vector3(-1, -1, 1), Vector3(0, -1, 0)],
+	]
+	for face: Array in faces:
+		var normal: Vector3 = (basis * face[4]).normalized()
+		var color := _ruin_shade(face[4], tone)
+		var first := buf.verts.size()
+		for k in range(4):
+			buf.verts.append(center + basis * (face[k] * half))
+			buf.norms.append(normal)
+			buf.uvs.append(uv)
+			buf.cols.append(color)
+		buf.idx.append(first)
+		buf.idx.append(first + 2)
+		buf.idx.append(first + 1)
+		buf.idx.append(first)
+		buf.idx.append(first + 3)
+		buf.idx.append(first + 2)
+
+
+## 低面数瓦砾锥：六边底面与一个顶点，相邻面交替深浅。
+static func _append_ruin_heap(buf: MeshBuf, center: Vector3, radius: float, height: float, tone: String) -> void:
+	var apex := center + Vector3(0.0, height, 0.0)
+	var sides := 6
+	var ring: Array[Vector3] = []
+	for i in sides:
+		var angle := TAU * float(i) / float(sides) + 0.35
+		# 确定性的半径起伏，让轮廓不成正多边形。
+		var r := radius * (0.80 + 0.20 * float((i * 7 % 5)) / 4.0)
+		ring.append(center + Vector3(cos(angle) * r, 0.0, sin(angle) * r))
+	for i in sides:
+		var a: Vector3 = ring[i]
+		var b: Vector3 = ring[(i + 1) % sides]
+		# Godot draws clockwise faces from the front, so the front normal is -(e1 x e2).
+		var normal := -(b - a).cross(apex - a).normalized()
+		var outward := (a + b) * 0.5 - center
+		if normal.dot(outward) < 0.0:
+			normal = -normal
+			var swap := a
+			a = b
+			b = swap
+		var first := buf.verts.size()
+		for point: Vector3 in [apex, a, b]:
+			buf.verts.append(point)
+			buf.norms.append(normal)
+		buf.uvs.append(RUIN_TONE[tone][0])
+		buf.uvs.append(RUIN_TONE["slate" if tone != "slate" else "stone"][0])
+		buf.uvs.append(RUIN_TONE[tone][0])
+		buf.cols.append(_ruin_shade(normal, tone))
+		buf.cols.append(_ruin_shade(normal, "slate" if tone != "slate" else "stone"))
+		buf.cols.append(_ruin_shade(normal, tone))
+		buf.idx.append(first)
+		buf.idx.append(first + 1)
+		buf.idx.append(first + 2)
 
 
 static func _build_bridge_mesh() -> ArrayMesh:

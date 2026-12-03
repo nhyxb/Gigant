@@ -57,18 +57,22 @@ public:
 	/// 配置 LOD 切换阈值与阴影投射策略（带 12 m 滞后环防抖）。
 	void configure_lod_distances(double p_lod0_m, double p_lod1_m, double p_lod2_m,
 			bool p_lod1_cast_shadow);
+	void set_palette_only(bool p_enabled);
 
 	/// 注册建筑原型（LOD0 必填，LOD1/LOD2 可为空；内部创建对应 GigantMultiMeshPool）。
 	bool register_archetype(int64_t p_arch_id, int64_t p_zone_mask, int64_t p_min_floors,
 			int64_t p_max_floors, const Vector3 &p_natural_size, const Color &p_proxy_color,
 			const Ref<Mesh> &p_lod0, const Ref<Mesh> &p_lod1, const Ref<Mesh> &p_lod2,
-			int64_t p_pool_capacity);
+			int64_t p_pool_capacity, const Ref<Mesh> &p_palette_lod2 = Ref<Mesh>());
 
 	/// 初始化共享远景/桥梁池（S0FarPool、S1ProxyPool、BridgePool）。
 	bool setup_shared_pools(const Ref<Mesh> &p_s0_far_mesh, const Ref<Material> &p_s0_far_mat,
 			int64_t p_s0_far_cap, const Ref<Mesh> &p_s1_proxy_mesh, const Ref<Material> &p_s1_proxy_mat,
 			int64_t p_s1_proxy_cap, const Ref<Mesh> &p_bridge_mesh, const Ref<Material> &p_bridge_mat,
 			int64_t p_bridge_cap);
+
+	/// 四套程序化废墟堆共享同一材质，各自成一个尾部交换池（ADR-20 表现层附录 §3）。
+	bool setup_ruin_pools(const Array &p_meshes, const Ref<Material> &p_material, int64_t p_capacity);
 
 	/// 设置地基基座深度（默认 5.0 m，与资产目录归一化对齐）。
 	void set_foundation_depth_m(double p_depth_m);
@@ -139,6 +143,8 @@ private:
 		Vector3 natural_size = Vector3(10.0f, 10.0f, 10.0f);
 		Color proxy_color = Color(0.8f, 0.8f, 0.8f, 1.0f);
 		int64_t pool_ids[3] = { -1, -1, -1 }; // LOD0, LOD1, LOD2
+		Ref<Mesh> standard_lod2;
+		Ref<Mesh> palette_lod2;
 	};
 
 	struct BuildingRecord {
@@ -195,12 +201,15 @@ private:
 	double lod1_m = 360.0;
 	double lod2_m = 540.0;
 	bool lod1_cast_shadow = true;
+	bool palette_only = false;
 	double foundation_depth_m = 5.0;
 
 	// 相机与浮动原点全局状态（ADR-08 / ADR-10）
 	double cam_gx = 0.0;
+	double cam_gy = 0.0;
 	double cam_gz = 0.0;
 	double last_lod_eval_gx = 0.0;
+	double last_lod_eval_gy = 0.0;
 	double last_lod_eval_gz = 0.0;
 	bool lod_eval_valid = false;
 	int64_t origin_chunk_x = 0;
@@ -214,7 +223,8 @@ private:
 	int64_t s0_far_pool_id = -1;
 	int64_t s1_proxy_pool_id = -1;
 	int64_t bridge_pool_id = -1;
-	int64_t ruin_pool_id = -1;
+	std::vector<int64_t> ruin_pool_ids;
+	int64_t ruin_capacity_overflows = 0;
 
 	// 活跃实例跟踪
 	std::unordered_map<int64_t, BuildingRecord> building_map;
@@ -243,10 +253,12 @@ private:
 	int64_t _pool_for_tier(const Archetype &p_arch, int32_t p_tier) const;
 	Transform3D _make_building_transform(const BuildingRecord &p_rec, int32_t p_tier) const;
 	void _sync_pool_visibility(int64_t p_pool_id);
+	double _distance_to_camera(const BuildingRecord &p_rec) const;
 	void _add_bridge_refs(int64_t p_chunk_x, int64_t p_chunk_z, const Dictionary &p_city, bool p_is_s0);
 	void _release_bridge_refs(int64_t p_chunk_x, int64_t p_chunk_z, bool p_is_s0);
 	bool _remove_building(int64_t p_building_id);
-	void _place_ruin(int64_t p_id, double p_wx, double p_wz, const Vector3 &p_size);
+	int64_t _ruin_pool_of(int64_t p_building_id) const;
+	void _place_ruin(int64_t p_id, double p_wx, double p_wz, const Vector3 &p_size, int32_t p_orient_deg);
 	void _refresh_ruin_heights(const std::vector<int64_t> &p_ids);
 	void _collapse_active_building(int64_t p_id);
 	void _refresh_s1_proxy_damage(const ChunkKey &p_block_key);

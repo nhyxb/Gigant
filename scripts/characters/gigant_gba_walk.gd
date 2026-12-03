@@ -205,6 +205,16 @@ func planted(foot: int) -> bool:
 	return bool(_reference.value_track_interpolate(track, _leg_phase[foot]))
 
 
+## Foot at the apex of its retimed swing, or -1 while lifting or striking.
+func apex_foot() -> int:
+	for foot in 2:
+		var local := fposmod(_phase + 0.5 * foot, 1.0)
+		var swing := (local - CONTACT_FRACTION) / (1.0 - CONTACT_FRACTION)
+		if _hold_share > _pre_share and swing > _pre_share and swing < _hold_share:
+			return foot
+	return -1
+
+
 func _window_seconds(height: float) -> float:
 	if not ClassDB.class_exists("GigantGiantSimulation"):
 		return (1.0 - CONTACT_FRACTION) * 2.227

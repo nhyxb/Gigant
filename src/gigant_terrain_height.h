@@ -55,6 +55,7 @@ public:
 	static constexpr double HILLS_WAVELENGTH = 256.0; ///< m
 	static constexpr double HILLS_AMP = 12.0; ///< m
 	static constexpr double HILLS_TERRACE_LEVELS = 4.0; ///< 台地阶数
+	static constexpr double HILLS_MEAN = 5.0; ///< 丘陵层取值范围 [-1, 11] 的均值
 	static constexpr double RIVER_WAVELENGTH = 512.0; ///< m
 	static constexpr double RIVER_DEPTH = 4.0; ///< m（浅滩下切上限）
 	static constexpr double RIVER_HALF_BAND = 0.06; ///< 谷线带（|n| ≤ 此值为谷）
@@ -74,6 +75,9 @@ public:
 	float sample_world(double p_wx, double p_wz) const;
 	/// 世界坐标采样（不含陨坑 = 物理层静态基座；ADR-05 方案 B：物理高度场为纯净宏观地貌）。
 	float sample_world_base(double p_wx, double p_wz) const;
+	/// The same height with the hill and ridge relief around its mean written to r_relief.
+	/// Rendering attenuates only that part at high observation scales (ADR-20 表现层附录 §2).
+	float sample_world_with_relief(double p_wx, double p_wz, double &r_relief) const;
 	// The same land and ridge before the fordable river/bank profile is applied.
 	float sample_world_before_river(double p_wx, double p_wz) const;
 	/// 快速采样 river 层下切深度（<= 0，m；与 sample_layers_global["river"] 精确同源）。

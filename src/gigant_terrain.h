@@ -111,6 +111,24 @@ public:
 	/// 渲染层真值采样（含陨坑；与 GigantTerrainHeight.sample_global 同源）。
 	float sample_height_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset) const;
 
+	/// Height of the surface the Clipmap actually draws at a world position, including
+	/// the relief attenuation. It follows the level choice, seam stitching, triangle
+	/// split and relief fade of the terrain shader, so
+	/// ground-hugging geometry can be placed on the rendered surface (ADR-20 表现层附录 §4).
+	double surface_height(double p_wx, double p_wz) const;
+	/// Grid spacing in metres of the level that draws a world position.
+	int64_t surface_spacing(double p_wx, double p_wz) const;
+
+	// Relief attenuation (ADR-20 表现层附录 §2). Only hill and ridge relief is scaled;
+	// footprint depth stays. The area within p_inner_m of the focus keeps its full relief.
+	void set_relief_scale(double p_scale);
+	void set_macro_blend(double p_blend);
+	void set_horizon_far(double p_distance);
+	void set_giant_shadow(const Ref<Texture2D> &p_mask, const Vector3 &p_center,
+			const Vector3 &p_u, const Vector3 &p_v, double p_strength);
+	void set_relief_focus(double p_wx, double p_wz, double p_inner_m, double p_outer_m);
+	double get_relief_scale() const { return relief_scale; }
+
 	/// 读取某级存储槽位现值（R32F；快照/一致性断言用）。
 	float read_slot(int64_t p_level, int64_t p_slot_x, int64_t p_slot_z) const;
 
@@ -135,6 +153,8 @@ public:
 	Dictionary get_stats() const;
 
 	int64_t get_level_count() const;
+	bool is_initialized() const { return initialized; }
+	int64_t get_base_level() const { return base_level; }
 
 	static void _bind_methods();
 
@@ -145,6 +165,17 @@ private:
 	std::vector<Ref<ImageTexture>> textures; ///< R32F 129×129
 	std::vector<Ref<Image>> images; ///< 最近发布载体
 	std::vector<std::vector<float>> tile; ///< CPU 权威纹素数据（torus 存储，129×129/级）
+	std::vector<Ref<ImageTexture>> relief_textures; ///< R32F 129×129 丘陵与山脊的起伏量
+	std::vector<std::vector<float>> relief_tile; ///< CPU 权威起伏纹素（与高度同址）
+	double relief_scale = 1.0;
+	double macro_blend = 0.0;
+	double horizon_far = 0.0;
+	bool shadow_active = false;
+	double relief_focus_x = 0.0;
+	double relief_focus_z = 0.0;
+	double relief_inner_m = 0.0;
+	double relief_outer_m = 1.0;
+	bool relief_focus_valid = false;
 	std::vector<Ref<ImageTexture>> surface_textures; ///< RGBA8 129×129 地表控制遮罩
 	std::vector<Ref<Image>> surface_images;
 	std::vector<std::vector<uint8_t>> surface_tile; ///< 129×129×4（R路网/G城市/B河道/A保留）
@@ -175,6 +206,11 @@ private:
 	std::unique_ptr<GigantCityGenerator::SurfaceQuery> regional_surface;
 	uint16_t regional_dirty = 0;
 	bool regional_enabled = false;
+	Ref<ImageTexture> regional_atlas;
+	int64_t regional_center_x = 0;
+	int64_t regional_center_z = 0;
+	void _update_regional_atlas();
+	void _bind_regional_atlas_origin();
 	int64_t surface_flushes = 0;
 
 	Ref<GigantTerrainHeight> height;
@@ -216,7 +252,7 @@ private:
 	void _publish_tile(int64_t p_level); ///< tile → Image → ImageTexture.update
 	Ref<GigantWorldCore> world_core;
 	int64_t crater_texels = 0;
-	float _sample_height(int64_t p_wx, int64_t p_wz, int64_t p_spacing) const;
+	float _sample_height(int64_t p_wx, int64_t p_wz, int64_t p_spacing, float *r_relief = nullptr) const;
 	void _publish_surface_tile(int64_t p_level); ///< surface_tile → Image → ImageTexture.update
 	void _eval_surface_cell(int64_t p_level, int64_t p_wx_cell, int64_t p_wz_cell, uint8_t *r_rgba) const;
 	void _full_regen_surface_level(int64_t p_level);
@@ -224,6 +260,15 @@ private:
 	void _update_node_position(int64_t p_level);
 	void _update_wrap_uniform(int64_t p_level);
 	void _bind_level_textures(int64_t p_level);
+	void _update_relief_uniforms(int64_t p_level);
+	void _publish_relief_tile(int64_t p_level);
+	/// Mirrors of the terrain shader's per-vertex sampling, in level index coordinates.
+	float _texel(int64_t p_level, int64_t p_wx_cell, int64_t p_wz_cell, bool p_relief = false) const;
+	double _vertex_height(int64_t p_level, int64_t p_ix, int64_t p_iz, bool p_relief = false) const;
+	Vector2 _vertex_shift(int64_t p_level, int64_t p_ix, int64_t p_iz) const;
+	/// Whether level p_level draws a point with window index coordinates (p_kx, p_kz).
+	/// p_child_x / p_child_z are the centre cell indices of the finer level.
+	bool _window_draws(double p_kx, double p_kz, int64_t p_level, int64_t p_child_x, int64_t p_child_z) const;
 	Vector3 _window_center_local(int64_t p_level) const; ///< 窗口中心 Godot 局部坐标
 };
 

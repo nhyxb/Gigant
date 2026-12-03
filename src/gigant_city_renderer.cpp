@@ -6,10 +6,12 @@
 #include <godot_cpp/classes/geometry_instance3d.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/error_macros.hpp>
+#include <godot_cpp/core/math.hpp>
 #include <godot_cpp/core/memory.hpp>
 #include <godot_cpp/variant/aabb.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
+#include <godot_cpp/variant/vector2.hpp>
 
 #include <algorithm>
 #include <unordered_set>
@@ -71,6 +73,19 @@ void GigantCityRenderer::set_foundation_depth_m(double p_depth_m) {
 	foundation_depth_m = p_depth_m;
 }
 
+void GigantCityRenderer::set_palette_only(bool p_enabled) {
+	if (palette_only == p_enabled) {
+		return;
+	}
+	palette_only = p_enabled;
+	lod_eval_valid = false;
+	for (const Archetype &arch : archetypes) {
+		if (arch.palette_lod2.is_valid() && arch.pool_ids[2] >= 0) {
+			pools[(size_t)arch.pool_ids[2]].multimesh->set_mesh(p_enabled ? arch.palette_lod2 : arch.standard_lod2);
+		}
+	}
+}
+
 int64_t GigantCityRenderer::_create_pool_entry(const String &p_name, int32_t p_arch_id, int32_t p_lod_tier,
 		const Ref<Mesh> &p_mesh, const Ref<Material> &p_override_mat, int64_t p_capacity,
 		bool p_use_colors, bool p_cast_shadow) {
@@ -115,7 +130,7 @@ int64_t GigantCityRenderer::_create_pool_entry(const String &p_name, int32_t p_a
 bool GigantCityRenderer::register_archetype(int64_t p_arch_id, int64_t p_zone_mask, int64_t p_min_floors,
 		int64_t p_max_floors, const Vector3 &p_natural_size, const Color &p_proxy_color,
 		const Ref<Mesh> &p_lod0, const Ref<Mesh> &p_lod1, const Ref<Mesh> &p_lod2,
-		int64_t p_pool_capacity) {
+		int64_t p_pool_capacity, const Ref<Mesh> &p_palette_lod2) {
 	ERR_FAIL_COND_V_MSG(p_lod0.is_null(), false, "GigantCityRenderer.register_archetype: lod0 must not be null");
 	ERR_FAIL_COND_V_MSG(p_pool_capacity < 1, false, "GigantCityRenderer.register_archetype: capacity < 1");
 
@@ -141,8 +156,11 @@ bool GigantCityRenderer::register_archetype(int64_t p_arch_id, int64_t p_zone_ma
 				p_lod1, Ref<Material>(), p_pool_capacity, false, lod1_cast_shadow);
 	}
 	if (p_lod2.is_valid() && p_lod2 != p_lod1 && p_lod2 != p_lod0) {
+		arch.standard_lod2 = p_lod2;
+		arch.palette_lod2 = p_palette_lod2;
 		arch.pool_ids[2] = _create_pool_entry(prefix + String("_LOD2"), (int32_t)p_arch_id, LOD_2,
-				p_lod2, Ref<Material>(), p_pool_capacity, false, false);
+				palette_only && p_palette_lod2.is_valid() ? p_palette_lod2 : p_lod2,
+				Ref<Material>(), p_pool_capacity, false, false);
 	}
 	archetypes.push_back(arch);
 	return true;
@@ -158,9 +176,24 @@ bool GigantCityRenderer::setup_shared_pools(const Ref<Mesh> &p_s0_far_mesh, cons
 			p_s1_proxy_mesh, p_s1_proxy_mat, p_s1_proxy_cap, true, false);
 	bridge_pool_id = _create_pool_entry("RiverBridgeProxies", -3, -1,
 			p_bridge_mesh, p_bridge_mat, p_bridge_cap, false, false);
-	ruin_pool_id = _create_pool_entry("CollapsedBuildingProxies", -4, -1,
-			p_s1_proxy_mesh, p_s1_proxy_mat, p_s0_far_cap, true, false);
-	return s0_far_pool_id >= 0 && s1_proxy_pool_id >= 0 && bridge_pool_id >= 0 && ruin_pool_id >= 0;
+	return s0_far_pool_id >= 0 && s1_proxy_pool_id >= 0 && bridge_pool_id >= 0;
+}
+
+bool GigantCityRenderer::setup_ruin_pools(const Array &p_meshes, const Ref<Material> &p_material,
+		int64_t p_capacity) {
+	ERR_FAIL_COND_V_MSG(ruin_pool_ids.size() + p_meshes.size() > 4, false,
+			"GigantCityRenderer.setup_ruin_pools: at most four ruin sets");
+	ERR_FAIL_COND_V_MSG(p_capacity < 1, false, "GigantCityRenderer.setup_ruin_pools: capacity must be >= 1");
+	for (int64_t i = 0; i < p_meshes.size(); ++i) {
+		const Ref<Mesh> mesh = p_meshes[i];
+		ERR_FAIL_COND_V_MSG(mesh.is_null(), false, "GigantCityRenderer.setup_ruin_pools: mesh must not be null");
+		// Instance colours tint the vertex-colour fallback; the palette material ignores them.
+		const int64_t id = _create_pool_entry("CollapsedBuildingRubble" + String::num_int64(i), -4, -1,
+				mesh, p_material, p_capacity, true, false);
+		ERR_FAIL_COND_V(id < 0, false);
+		ruin_pool_ids.push_back(id);
+	}
+	return !ruin_pool_ids.empty();
 }
 
 int32_t GigantCityRenderer::_select_archetype(int64_t p_category, int64_t p_floors,
@@ -206,6 +239,9 @@ int32_t GigantCityRenderer::_select_archetype(int64_t p_category, int64_t p_floo
 
 int32_t GigantCityRenderer::_choose_lod_tier(const Archetype &p_arch, double p_dist,
 		int32_t p_current_tier) const {
+	if (palette_only && p_arch.pool_ids[2] >= 0) {
+		return LOD_2;
+	}
 	int32_t ideal = LOD_0;
 	if (p_current_tier < 0) {
 		if (p_dist <= lod0_m) {
@@ -484,21 +520,47 @@ Array GigantCityRenderer::apply_destruction(const Array &p_impacts) {
 	return slots;
 }
 
-void GigantCityRenderer::_place_ruin(int64_t p_id, double p_wx, double p_wz, const Vector3 &p_size) {
-	if (ruin_pool_id < 0 || height.is_null() || world_core.is_null()) {
+int64_t GigantCityRenderer::_ruin_pool_of(int64_t p_building_id) const {
+	if (ruin_pool_ids.empty()) {
+		return -1;
+	}
+	return ruin_pool_ids[size_t(splitmix64((uint64_t)p_building_id) % ruin_pool_ids.size())];
+}
+
+void GigantCityRenderer::_place_ruin(int64_t p_id, double p_wx, double p_wz, const Vector3 &p_size,
+		int32_t p_orient_deg) {
+	const int64_t pool_id = _ruin_pool_of(p_id);
+	if (pool_id < 0 || height.is_null() || world_core.is_null()) {
 		return;
 	}
-	auto &pool = pools[ruin_pool_id].pool;
+	auto &pool = pools[(size_t)pool_id].pool;
 	if (pool->get_active_count() >= pool->get_capacity()) {
-		++capacity_overflows;
+		++ruin_capacity_overflows;
 		return;
 	}
 	const double local_x = p_wx - double(origin_chunk_x) * CHUNK_M - origin_off_x;
 	const double local_z = p_wz - double(origin_chunk_z) * CHUNK_M - origin_off_z;
-	const double ground_y = height->sample_world_base(p_wx, p_wz) + world_core->height_delta(p_wx, p_wz);
-	const Transform3D pose(_basis_from_orient_and_scale(0, p_size), Vector3(local_x, ground_y, local_z));
-	if (pool->add_instance_colored(p_id, pose, Color(0.45, 0.38, 0.32))) {
-		_sync_pool_visibility(ruin_pool_id);
+	// Rest on the lowest ground under the footprint and sink in slightly, so the
+	// pile stays seated on slopes and inside the crater its building fell into.
+	const auto ground_at = [&](double x, double z) {
+		return height->sample_world_base(x, z) + world_core->height_delta(x, z);
+	};
+	double ground_y = ground_at(p_wx, p_wz);
+	const double hx = p_size.x * 0.5, hz = p_size.z * 0.5;
+	for (const double sx : { -1.0, 1.0 }) {
+		for (const double sz : { -1.0, 1.0 }) {
+			ground_y = std::min(ground_y, ground_at(p_wx + sx * hx, p_wz + sz * hz));
+		}
+	}
+	// The permanent ID picks the set; a second hash varies the stretch and shade.
+	const uint64_t variety = splitmix64((uint64_t)p_id >> 7);
+	const float stretch = 0.90f + 0.20f * float((variety >> 40) & 0xFFu) / 255.0f;
+	const float shade = 0.90f + 0.20f * float((variety >> 48) & 0xFFu) / 255.0f;
+	const Vector3 scaled(p_size.x * stretch, p_size.y, p_size.z * (2.0f - stretch));
+	const Transform3D pose(_basis_from_orient_and_scale(p_orient_deg, scaled),
+			Vector3(local_x, ground_y - p_size.y * 0.15, local_z));
+	if (pool->add_instance_colored(p_id, pose, Color(shade, shade, shade))) {
+		_sync_pool_visibility(pool_id);
 	}
 }
 
@@ -506,32 +568,35 @@ void GigantCityRenderer::_collapse_active_building(int64_t p_id) {
 	const auto active = building_map.find(p_id);
 	if (active != building_map.end()) {
 		const auto &b = active->second;
-		_place_ruin(p_id, b.world_x, b.world_z, b.ruin_size);
+		_place_ruin(p_id, b.world_x, b.world_z, b.ruin_size, b.orient_deg);
 		_remove_building(p_id);
 	}
 }
 
 void GigantCityRenderer::_refresh_ruin_heights(const std::vector<int64_t> &p_ids) {
-	if (ruin_pool_id < 0 || height.is_null()) {
+	if (height.is_null() || world_core.is_null()) {
 		return;
 	}
-	auto &pool = pools[ruin_pool_id].pool;
+	// A later footprint can deepen the ground under rubble that is already placed.
 	for (int64_t id : p_ids) {
-		const int64_t index = pool->get_instance_index(id);
-		if (index < 0) {
-			continue;
-		}
-		auto pose = pool->get_transform_by_index(index);
-		const double wx = double(origin_chunk_x) * CHUNK_M + origin_off_x + pose.origin.x;
-		const double wz = double(origin_chunk_z) * CHUNK_M + origin_off_z + pose.origin.z;
-		const float ground = height->sample_world_base(wx, wz) + world_core->height_delta(wx, wz);
-		if (ground != pose.origin.y) {
-			pose.origin.y = ground;
-			pool->update_instance_transform(id, pose);
+		for (const int64_t pool_id : ruin_pool_ids) {
+			auto &pool = pools[(size_t)pool_id].pool;
+			const int64_t index = pool->get_instance_index(id);
+			if (index < 0) {
+				continue;
+			}
+			auto pose = pool->get_transform_by_index(index);
+			const double wx = double(origin_chunk_x) * CHUNK_M + origin_off_x + pose.origin.x;
+			const double wz = double(origin_chunk_z) * CHUNK_M + origin_off_z + pose.origin.z;
+			const float seat = height->sample_world_base(wx, wz) + world_core->height_delta(wx, wz) -
+					0.15f * std::abs(pose.basis.get_column(1).y);
+			if (!Math::is_equal_approx(seat, pose.origin.y)) {
+				pose.origin.y = seat;
+				pool->update_instance_transform(id, pose);
+			}
 		}
 	}
 }
-
 void GigantCityRenderer::_refresh_s1_proxy_damage(const ChunkKey &p_block_key) {
 	auto it = s1_proxies_by_block.find(p_block_key);
 	if (world_core.is_null() || it == s1_proxies_by_block.end()) {
@@ -727,7 +792,7 @@ void GigantCityRenderer::on_s0_chunk_loaded(int64_t p_chunk_x, int64_t p_chunk_z
 		const int32_t orient_deg = (int32_t)(int64_t)b["orient_deg"];
 		const Vector3 ruin_size(sw * 0.82, std::clamp(height_m * 0.16, 1.1, 5.0), sd * 0.82);
 		if (std::binary_search(collapsed.begin(), collapsed.end(), uint64_t(bid))) {
-			_place_ruin(bid, wx, wz, ruin_size);
+			_place_ruin(bid, wx, wz, ruin_size, orient_deg);
 			owned_ids.push_back(bid);
 			continue;
 		}
@@ -764,10 +829,11 @@ void GigantCityRenderer::on_s0_chunk_loaded(int64_t p_chunk_x, int64_t p_chunk_z
 			placed_y = std::min(h_max + 0.15, h_min + std::max(eff_foundation - 0.6, 0.0));
 		}
 
-		const double dx = wx - cam_gx;
-		const double dz = wz - cam_gz;
-		const double dist = std::sqrt(dx * dx + dz * dz);
-		int32_t tier = _choose_lod_tier(arch, dist, -1);
+		BuildingRecord probe;
+		probe.world_x = wx;
+		probe.world_z = wz;
+		probe.placed_y = placed_y;
+		int32_t tier = _choose_lod_tier(arch, _distance_to_camera(probe), -1);
 		int64_t pid = _pool_for_tier(arch, tier);
 		if (pid >= 0 && pools[(size_t)pid].pool->get_active_count() >= pools[(size_t)pid].pool->get_capacity()) {
 			if (s0_far_pool_id >= 0 && pools[(size_t)s0_far_pool_id].pool->get_active_count()
@@ -851,9 +917,11 @@ void GigantCityRenderer::on_s0_chunk_unloaded(int64_t p_chunk_x, int64_t p_chunk
 	auto it = s0_chunk_buildings.find(ckey);
 	if (it != s0_chunk_buildings.end()) {
 		for (int64_t bid : it->second) {
-			if (ruin_pool_id >= 0 && pools[ruin_pool_id].pool->get_instance_index(bid) >= 0) {
-				pools[ruin_pool_id].pool->remove_instance(bid);
-				_sync_pool_visibility(ruin_pool_id);
+			for (const int64_t pool_id : ruin_pool_ids) {
+				if (pools[(size_t)pool_id].pool->get_instance_index(bid) >= 0) {
+					pools[(size_t)pool_id].pool->remove_instance(bid);
+					_sync_pool_visibility(pool_id);
+				}
 			}
 			auto bit = building_map.find(bid);
 			if (bit != building_map.end()) {
@@ -983,24 +1051,25 @@ int64_t GigantCityRenderer::update_camera_global(int64_t p_chunk_x, int64_t p_ch
 	gigant::grid::normalize(cx, cz, ox, oz);
 	cam_gx = (double)cx * (double)CHUNK_M + ox;
 	cam_gz = (double)cz * (double)CHUNK_M + oz;
+	cam_gy = (double)p_offset.y;
 
 	if (lod_eval_valid) {
 		const double dx = cam_gx - last_lod_eval_gx;
+		const double dy = cam_gy - last_lod_eval_gy;
 		const double dz = cam_gz - last_lod_eval_gz;
-		if (dx * dx + dz * dz < LOD_EVAL_MOVE_M * LOD_EVAL_MOVE_M) {
+		if (dx * dx + dy * dy + dz * dz < LOD_EVAL_MOVE_M * LOD_EVAL_MOVE_M) {
 			return 0;
 		}
 	}
 	last_lod_eval_gx = cam_gx;
+	last_lod_eval_gy = cam_gy;
 	last_lod_eval_gz = cam_gz;
 	lod_eval_valid = true;
 
 	int64_t switched = 0;
 	for (auto &kv : building_map) {
 		BuildingRecord &rec = kv.second;
-		const double dx = rec.world_x - cam_gx;
-		const double dz = rec.world_z - cam_gz;
-		const double dist = std::sqrt(dx * dx + dz * dz);
+		const double dist = _distance_to_camera(rec);
 		const Archetype &arch = archetypes[(size_t)rec.arch_idx];
 		const int32_t new_tier = _choose_lod_tier(arch, dist, rec.lod_tier);
 		if (new_tier == rec.lod_tier) {
@@ -1033,6 +1102,15 @@ int64_t GigantCityRenderer::update_camera_global(int64_t p_chunk_x, int64_t p_ch
 		lod_switches += 1;
 	}
 	return switched;
+}
+
+double GigantCityRenderer::_distance_to_camera(const BuildingRecord &p_rec) const {
+	// Slant range: a giant's camera sits high above the blocks below it, and those
+	// are as far from the eye as the blocks at the same height near the horizon.
+	const double dx = p_rec.world_x - cam_gx;
+	const double dz = p_rec.world_z - cam_gz;
+	const double dy = cam_gy - p_rec.placed_y;
+	return std::sqrt(dx * dx + dz * dz + dy * dy);
 }
 
 Dictionary GigantCityRenderer::on_origin_shifted(const Vector3 &p_offset) {
@@ -1176,6 +1254,10 @@ Dictionary GigantCityRenderer::verify_all_mappings() const {
 Dictionary GigantCityRenderer::get_stats() const {
 	int64_t lod_counts[4] = { 0, 0, 0, 0 };
 	int64_t active_pools = 0;
+	int64_t ruins = 0;
+	for (const int64_t pool_id : ruin_pool_ids) {
+		ruins += pools[(size_t)pool_id].pool->get_active_count();
+	}
 	int64_t total_uploads = 0;
 	for (const PoolEntry &pe : pools) {
 		if (pe.pool->get_active_count() > 0) {
@@ -1199,7 +1281,9 @@ Dictionary GigantCityRenderer::get_stats() const {
 	out["s0_chunks"] = (int64_t)s0_chunk_buildings.size();
 	out["s1_chunks"] = (int64_t)s1_chunk_blocks.size();
 	out["s0_buildings"] = (int64_t)building_map.size();
-	out["s0_ruins"] = ruin_pool_id >= 0 ? pools[ruin_pool_id].pool->get_active_count() : 0;
+	out["s0_ruins"] = ruins;
+	out["ruin_sets"] = (int64_t)ruin_pool_ids.size();
+	out["ruin_capacity_overflows"] = ruin_capacity_overflows;
 	out["s0_lod0"] = lod_counts[0];
 	out["s0_lod1"] = lod_counts[1];
 	out["s0_lod2"] = lod_counts[2];
@@ -1235,6 +1319,7 @@ void GigantCityRenderer::clear_instances() {
 }
 
 void GigantCityRenderer::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("set_palette_only", "enabled"), &GigantCityRenderer::set_palette_only);
 	ClassDB::bind_method(D_METHOD("set_height_authority", "height"),
 			&GigantCityRenderer::set_height_authority);
 	ClassDB::bind_method(D_METHOD("configure_lod_distances", "lod0_m", "lod1_m", "lod2_m",
@@ -1242,9 +1327,11 @@ void GigantCityRenderer::_bind_methods() {
 			&GigantCityRenderer::configure_lod_distances);
 	ClassDB::bind_method(D_METHOD("set_foundation_depth_m", "depth_m"),
 			&GigantCityRenderer::set_foundation_depth_m);
+	ClassDB::bind_method(D_METHOD("setup_ruin_pools", "meshes", "material", "capacity"),
+			&GigantCityRenderer::setup_ruin_pools);
 	ClassDB::bind_method(D_METHOD("register_archetype", "arch_id", "zone_mask", "min_floors",
-					"max_floors", "natural_size", "proxy_color", "lod0", "lod1", "lod2", "pool_capacity"),
-			&GigantCityRenderer::register_archetype);
+					"max_floors", "natural_size", "proxy_color", "lod0", "lod1", "lod2", "pool_capacity", "palette_lod2"),
+			&GigantCityRenderer::register_archetype, DEFVAL(Variant()));
 	ClassDB::bind_method(D_METHOD("setup_shared_pools", "s0_far_mesh", "s0_far_mat", "s0_far_cap",
 					"s1_proxy_mesh", "s1_proxy_mat", "s1_proxy_cap",
 					"bridge_mesh", "bridge_mat", "bridge_cap"),

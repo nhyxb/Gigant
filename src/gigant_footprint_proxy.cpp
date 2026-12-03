@@ -119,8 +119,9 @@ void GigantStreamScheduler::update_footprint_proxy(CharacterBody3D *p_human) {
 		for (int j = 0; j < PROXY_SIDE; ++j) {
 			for (int i = 0; i < PROXY_SIDE; ++i) {
 				const int a = j * step + i;
-				add_triangle(a, a + 1, a + step);
-				add_triangle(a + 1, a + step + 1, a + step);
+				// Match the Clipmap's diagonal so the capsule and the rendered pit share a floor.
+				add_triangle(a, a + 1, a + step + 1);
+				add_triangle(a, a + step + 1, a + step);
 			}
 		}
 		ring_root->add_child(footprint_proxy);

@@ -9,6 +9,7 @@
 #include <godot_cpp/core/error_macros.hpp>
 #include <godot_cpp/core/memory.hpp>
 #include <godot_cpp/variant/array.hpp>
+#include <godot_cpp/variant/vector2.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -18,6 +19,9 @@
 using namespace godot;
 
 namespace {
+constexpr int REGIONAL_PIXELS = 512;
+constexpr int REGIONAL_STEP_M = 512;
+constexpr int REGIONAL_SIZE_M = REGIONAL_PIXELS * REGIONAL_STEP_M;
 constexpr int64_t TEX_N = GigantTerrain::CELLS_PER_SIDE + 1; ///< 129
 
 String _i(int64_t p_v) {
@@ -55,7 +59,7 @@ int64_t GigantTerrain::slot_index(int64_t p_world_cell) {
 }
 
 double GigantTerrain::_skirt_depth_for_spacing(int64_t p_spacing) {
-	return std::min(850.0, 4.0 * p_spacing + 8.0);
+	return std::clamp(4.0 * p_spacing + 8.0, 12.0, 1350.0);
 }
 
 double GigantTerrain::_coverage_radius() const {
@@ -80,6 +84,9 @@ double GigantTerrain::update_horizon(double p_requested_radius_m, bool p_keep_gr
 			break;
 		}
 	}
+	if (base_level > 0) {
+		_update_regional_atlas();
+	}
 	return _coverage_radius();
 }
 
@@ -92,6 +99,8 @@ void GigantTerrain::_shift_base_level(int64_t p_direction) {
 	rotate(tile);
 	rotate(images);
 	rotate(textures);
+	rotate(relief_tile);
+	rotate(relief_textures);
 	rotate(surface_tile);
 	rotate(surface_images);
 	rotate(surface_textures);
@@ -143,6 +152,11 @@ Vector3 GigantTerrain::_window_center_local(int64_t p_level) const {
 void GigantTerrain::_update_node_position(int64_t p_level) {
 	ERR_FAIL_COND(p_level < 0 || p_level >= level_count);
 	nodes[(size_t)p_level]->set_position(_window_center_local(p_level));
+	constexpr int64_t macro_period = 4194304;
+	const int64_t spacing = _spacing(p_level);
+	materials[p_level]->set_shader_parameter("u_macro_center", Vector2(
+			_euclid_mod((_start_cell_x(p_level) + 64) * spacing, macro_period),
+			_euclid_mod((_start_cell_z(p_level) + 64) * spacing, macro_period)));
 }
 
 void GigantTerrain::_update_wrap_uniform(int64_t p_level) {
@@ -152,6 +166,13 @@ void GigantTerrain::_update_wrap_uniform(int64_t p_level) {
 	if (materials[(size_t)p_level].is_valid()) {
 		materials[(size_t)p_level]->set_shader_parameter("u_wrap",
 				Vector2((float)(double)wrap_x, (float)(double)wrap_z));
+		if (p_level + 1 < level_count) {
+			materials[p_level]->set_shader_parameter("u_coarser_wrap", Vector2(
+					slot_index(_start_cell_x(p_level + 1)), slot_index(_start_cell_z(p_level + 1))));
+			materials[p_level]->set_shader_parameter("u_coarser_bias", Vector2(
+					_euclid_mod(_start_cell_x(p_level) + 64, 2) * 0.5,
+					_euclid_mod(_start_cell_z(p_level) + 64, 2) * 0.5));
+		}
 		if (p_level > 0) {
 			// The child snaps at half the parent's spacing. Move the inner
 			// boundary to the child's center while the outer boundary stays put.
@@ -171,10 +192,251 @@ void GigantTerrain::_bind_level_textures(int64_t p_level) {
 	auto &material = materials[p_level];
 	material->set_shader_parameter("u_height", textures[p_level]);
 	material->set_shader_parameter("u_surface_mask", surface_textures[p_level]);
+	material->set_shader_parameter("u_relief", relief_textures[p_level]);
+	material->set_shader_parameter("u_spacing", double(_spacing(p_level)));
+	if (p_level + 1 < level_count) {
+		material->set_shader_parameter("u_coarser_surface", surface_textures[p_level + 1]);
+	}
 	if (p_level > 0) {
 		material->set_shader_parameter("u_finer_height", textures[p_level - 1]);
-		material->set_shader_parameter("u_finer_surface", surface_textures[p_level - 1]);
+		material->set_shader_parameter("u_finer_relief", relief_textures[p_level - 1]);
 	}
+	_update_relief_uniforms(p_level);
+}
+
+void GigantTerrain::_update_relief_uniforms(int64_t p_level) {
+	const Ref<ShaderMaterial> &material = materials[(size_t)p_level];
+	if (material.is_null()) {
+		return;
+	}
+	material->set_shader_parameter("u_relief_scale", relief_scale);
+	// The focus is a world position; the shader compares it with local scene positions.
+	const double ogx = (double)origin_chunk_x * CHUNK_M + origin_off_x;
+	const double ogz = (double)origin_chunk_z * CHUNK_M + origin_off_z;
+	material->set_shader_parameter("u_relief_focus",
+			Vector2((float)(relief_focus_x - ogx), (float)(relief_focus_z - ogz)));
+	material->set_shader_parameter("u_relief_range", Vector2((float)relief_inner_m, (float)relief_outer_m));
+}
+
+void GigantTerrain::set_relief_scale(double p_scale) {
+	if (!initialized || !std::isfinite(p_scale) || p_scale == relief_scale) {
+		return;
+	}
+	relief_scale = std::clamp(p_scale, 0.0, 1.0);
+	for (int64_t l = 0; l < level_count; ++l) {
+		materials[(size_t)l]->set_shader_parameter("u_relief_scale", relief_scale);
+	}
+}
+
+void GigantTerrain::set_horizon_far(double p_distance) {
+	if (std::abs(horizon_far - p_distance) < 0.05) {
+		return;
+	}
+	horizon_far = p_distance;
+	for (const auto &material : materials) {
+		material->set_shader_parameter("u_horizon_far", horizon_far);
+	}
+}
+
+void GigantTerrain::set_macro_blend(double p_blend) {
+	const double blend = std::clamp(p_blend, 0.0, 1.0);
+	if (blend == macro_blend) {
+		return;
+	}
+	macro_blend = blend;
+	for (const auto &material : materials) {
+		material->set_shader_parameter("u_macro_blend", macro_blend);
+	}
+}
+
+void GigantTerrain::set_giant_shadow(const Ref<Texture2D> &p_mask, const Vector3 &p_center,
+		const Vector3 &p_u, const Vector3 &p_v, double p_strength) {
+	if (p_strength <= 0.0 && !shadow_active) {
+		return;
+	}
+	shadow_active = p_strength > 0.0;
+	for (const auto &material : materials) {
+		if (shadow_active) {
+			material->set_shader_parameter("u_giant_shadow", p_mask);
+			material->set_shader_parameter("u_shadow_center", p_center);
+			material->set_shader_parameter("u_shadow_u", p_u);
+			material->set_shader_parameter("u_shadow_v", p_v);
+		}
+		material->set_shader_parameter("u_shadow_strength", p_strength);
+	}
+}
+
+void GigantTerrain::set_relief_focus(double p_wx, double p_wz, double p_inner_m, double p_outer_m) {
+	if (!initialized || !std::isfinite(p_wx) || !std::isfinite(p_wz)) {
+		return;
+	}
+	relief_focus_valid = true;
+	relief_focus_x = p_wx;
+	relief_focus_z = p_wz;
+	relief_inner_m = std::max(0.0, p_inner_m);
+	relief_outer_m = std::max(relief_inner_m + 1.0, p_outer_m);
+	for (int64_t l = 0; l < level_count; ++l) {
+		_update_relief_uniforms(l);
+	}
+}
+
+void GigantTerrain::_publish_relief_tile(int64_t p_level) {
+	std::vector<float> &data = relief_tile[(size_t)p_level];
+	PackedByteArray bytes;
+	bytes.resize((int64_t)(data.size()) * 4);
+	std::memcpy(bytes.ptrw(), data.data(), data.size() * sizeof(float));
+	Ref<Image> img = Image::create_from_data((int32_t)TEX_N, (int32_t)TEX_N, false, Image::FORMAT_RF, bytes);
+	if (relief_textures[(size_t)p_level].is_null()) {
+		relief_textures[(size_t)p_level] = ImageTexture::create_from_image(img);
+	} else {
+		relief_textures[(size_t)p_level]->update(img);
+	}
+	if (materials[(size_t)p_level].is_valid()) {
+		materials[(size_t)p_level]->set_shader_parameter("u_relief", relief_textures[(size_t)p_level]);
+	}
+}
+
+float GigantTerrain::_texel(int64_t p_level, int64_t p_wx_cell, int64_t p_wz_cell, bool p_relief) const {
+	const std::vector<float> &source = p_relief ? relief_tile[(size_t)p_level] : tile[(size_t)p_level];
+	return source[(size_t)(slot_index(p_wz_cell) * TEX_N + slot_index(p_wx_cell))];
+}
+
+Vector2 GigantTerrain::_vertex_shift(int64_t p_level, int64_t p_ix, int64_t p_iz) const {
+	// Coarse rings move the four cells next to their inner seam onto the finer grid.
+	if (p_level <= 0) {
+		return Vector2();
+	}
+	const int64_t child_x = _start_cell_x(p_level - 1) + CELLS_PER_SIDE / 2;
+	const int64_t child_z = _start_cell_z(p_level - 1) + CELLS_PER_SIDE / 2;
+	const int64_t edge = std::max(std::llabs(p_ix - CELLS_PER_SIDE / 2), std::llabs(p_iz - CELLS_PER_SIDE / 2));
+	const double weight = std::clamp((36.0 - (double)edge) / 4.0, 0.0, 1.0);
+	// u_inner_shift is half a mesh cell per unit of parity, i.e. half an index cell.
+	return Vector2(0.5 * (double)(_euclid_mod(child_x, 2)) * weight,
+			0.5 * (double)(_euclid_mod(child_z, 2)) * weight);
+}
+
+double GigantTerrain::_vertex_height(int64_t p_level, int64_t p_ix, int64_t p_iz, bool p_relief) const {
+	const int64_t wx = _start_cell_x(p_level) + p_ix;
+	const int64_t wz = _start_cell_z(p_level) + p_iz;
+	const int64_t edge = std::max(std::llabs(p_ix - CELLS_PER_SIDE / 2), std::llabs(p_iz - CELLS_PER_SIDE / 2));
+	if (p_level > 0 && edge == 32) {
+		// The inner boundary reads the finer level at even fine indices.
+		return _texel(p_level - 1, _start_cell_x(p_level - 1) + 2 * (p_ix - 32),
+				_start_cell_z(p_level - 1) + 2 * (p_iz - 32), p_relief);
+	}
+	const float own = _texel(p_level, wx, wz, p_relief);
+	if (p_level + 1 < level_count && edge == CELLS_PER_SIDE / 2) {
+		// Odd vertices on the outer edge lie between two coarser samples.
+		const int64_t odd_x = _euclid_mod(p_ix, 2);
+		const int64_t odd_z = _euclid_mod(p_iz, 2);
+		if (odd_x + odd_z > 0) {
+			return 0.5 * (_texel(p_level, wx - odd_x, wz - odd_z, p_relief) + _texel(p_level, wx + odd_x, wz + odd_z, p_relief));
+		}
+		return own;
+	}
+	const Vector2 fraction = _vertex_shift(p_level, p_ix, p_iz);
+	if (fraction.x + fraction.y > 0.0) {
+		const double major = std::max(fraction.x, fraction.y);
+		const double minor = std::min(fraction.x, fraction.y);
+		const bool along_x = fraction.x >= fraction.y;
+		return own * (1.0 - major) + _texel(p_level, wx + (along_x ? 1 : 0), wz + (along_x ? 0 : 1), p_relief) * (major - minor) +
+				_texel(p_level, wx + 1, wz + 1, p_relief) * minor;
+	}
+	return own;
+}
+
+// The finest level covers its whole window; each coarser ring draws only the part
+// of its window outside the hole that the finer level fills. The finer window is
+// offset by half a cell whenever its centre index is odd.
+bool GigantTerrain::_window_draws(double p_kx, double p_kz, int64_t p_level, int64_t p_child_x, int64_t p_child_z) const {
+	if (p_kx < 0.0 || p_kx > (double)(TEX_N - 1) || p_kz < 0.0 || p_kz > (double)(TEX_N - 1)) {
+		return false; // Outside this level's window; a coarser ring draws it.
+	}
+	if (p_level == 0) {
+		return true;
+	}
+	const double lo_x = 32.0 + 0.5 * (double)_euclid_mod(p_child_x, 2);
+	const double lo_z = 32.0 + 0.5 * (double)_euclid_mod(p_child_z, 2);
+	// Inside the hole a finer level draws it. That level is visited first.
+	return !(p_kx > lo_x && p_kx < lo_x + 64.0 && p_kz > lo_z && p_kz < lo_z + 64.0);
+}
+
+int64_t GigantTerrain::surface_spacing(double p_wx, double p_wz) const {
+	ERR_FAIL_COND_V(!initialized, 1);
+	for (int64_t l = 0; l < level_count; ++l) {
+		const int64_t s = _spacing(l);
+		const int64_t child_x = l > 0 ? _start_cell_x(l - 1) + CELLS_PER_SIDE / 2 : 0;
+		const int64_t child_z = l > 0 ? _start_cell_z(l - 1) + CELLS_PER_SIDE / 2 : 0;
+		const double kx = p_wx / (double)s - (double)_start_cell_x(l);
+		const double kz = p_wz / (double)s - (double)_start_cell_z(l);
+		// The finer window is offset by half a cell whenever its centre index is odd.
+		if (!_window_draws(kx, kz, l, child_x, child_z)) {
+			continue;
+		}
+		return s;
+	}
+	return _spacing(level_count - 1);
+}
+
+double GigantTerrain::surface_height(double p_wx, double p_wz) const {
+	ERR_FAIL_COND_V(!initialized || !std::isfinite(p_wx) || !std::isfinite(p_wz), 0.0);
+	const Vector2 point(p_wx, p_wz);
+	for (int64_t l = 0; l < level_count; ++l) {
+		const int64_t s = _spacing(l);
+		const int64_t child_x = l > 0 ? _start_cell_x(l - 1) + CELLS_PER_SIDE / 2 : 0;
+		const int64_t child_z = l > 0 ? _start_cell_z(l - 1) + CELLS_PER_SIDE / 2 : 0;
+		const double kx = p_wx / (double)s - (double)_start_cell_x(l);
+		const double kz = p_wz / (double)s - (double)_start_cell_z(l);
+		if (!_window_draws(kx, kz, l, child_x, child_z)) {
+			continue;
+		}
+		const int64_t ix = std::clamp(int64_t(std::floor(kx)), int64_t(0), TEX_N - 2);
+		const int64_t iz = std::clamp(int64_t(std::floor(kz)), int64_t(0), TEX_N - 2);
+		const int64_t sx = _start_cell_x(l);
+		const int64_t sz = _start_cell_z(l);
+		// Corner positions follow the same lateral seam shift as the mesh vertices.
+		const auto corner = [&](int64_t cx, int64_t cz) {
+			const Vector2 shift = _vertex_shift(l, cx, cz);
+			return Vector2((double)(sx + cx) * (double)s + (double)shift.x * (double)s,
+					(double)(sz + cz) * (double)s + (double)shift.y * (double)s);
+		};
+		const Vector2 p00 = corner(ix, iz), p10 = corner(ix + 1, iz), p01 = corner(ix, iz + 1), p11 = corner(ix + 1, iz + 1);
+		double h00 = _vertex_height(l, ix, iz), h10 = _vertex_height(l, ix + 1, iz);
+		double h01 = _vertex_height(l, ix, iz + 1), h11 = _vertex_height(l, ix + 1, iz + 1);
+		if (relief_scale < 1.0 && relief_focus_valid) {
+			// Same fade as the shader: full relief near the focus, attenuated far away.
+			const auto fade = [&](const Vector2 &at, double &r_height, double relief) {
+				const double from_focus = std::hypot((double)at.x - relief_focus_x, (double)at.y - relief_focus_z);
+				const double span = relief_outer_m - relief_inner_m;
+				const double t = span > 0.0 ? std::clamp((from_focus - relief_inner_m) / span, 0.0, 1.0) : 1.0;
+				r_height -= relief * (1.0 - relief_scale * (1.0 - 0.74 * macro_blend)) * t * t * (3.0 - 2.0 * t);
+			};
+			fade(p00, h00, _vertex_height(l, ix, iz, true));
+			fade(p10, h10, _vertex_height(l, ix + 1, iz, true));
+			fade(p01, h01, _vertex_height(l, ix, iz + 1, true));
+			fade(p11, h11, _vertex_height(l, ix + 1, iz + 1, true));
+		}
+		// The mesh splits each cell along the (0,0)-(1,1) diagonal.
+		const auto inside = [](const Vector2 &a, const Vector2 &b, const Vector2 &c, const Vector2 &p, double &r_wa, double &r_wb) {
+			const Vector2 v0 = b - a, v1 = c - a, v2 = p - a;
+			const double den = v0.x * v1.y - v1.x * v0.y;
+			r_wa = 1.0, r_wb = 0.0;
+			if (std::abs(den) < 1e-12) {
+				return false;
+			}
+			r_wb = (v2.x * v1.y - v1.x * v2.y) / den;
+			const double wc = (v0.x * v2.y - v2.x * v0.y) / den;
+			r_wa = 1.0 - r_wb - wc;
+			return r_wa >= -1e-9 && r_wb >= -1e-9 && wc >= -1e-9;
+		};
+		double wa = 0.0, wb = 0.0;
+		if (inside(p00, p10, p11, point, wa, wb)) {
+			return wa * h00 + wb * h10 + (1.0 - wa - wb) * h11;
+		}
+		inside(p00, p11, p01, point, wa, wb);
+		return wa * h00 + wb * h11 + (1.0 - wa - wb) * h01;
+	}
+	return (double)_sample_height(int64_t(std::floor(p_wx)), int64_t(std::floor(p_wz)), 1);
 }
 
 void GigantTerrain::_publish_tile(int64_t p_level) {
@@ -192,6 +454,7 @@ void GigantTerrain::_publish_tile(int64_t p_level) {
 	if (materials[(size_t)p_level].is_valid()) {
 		materials[(size_t)p_level]->set_shader_parameter("u_height", textures[(size_t)p_level]);
 	}
+	_publish_relief_tile(p_level);
 }
 
 void GigantTerrain::_publish_surface_tile(int64_t p_level) {
@@ -217,88 +480,62 @@ void GigantTerrain::_eval_surface_cell(int64_t p_level, int64_t p_wx_cell, int64
 	const int64_t world_x = p_wx_cell * s;
 	const int64_t world_z = p_wz_cell * s;
 
-	float river_m = height.is_valid() ? height->sample_world_river(world_x, world_z) : 0.0f;
-	if (regional_enabled && s >= 32 && height.is_valid()) {
-		// The coarse texel keeps subpixel waterways instead of dropping them
-		// as the sampling grid crosses either bank. A coarse power-of-two
-		// grid center would repeatedly sample the river noise at its zeroes.
-		const double sub = std::min(s * 0.27, 149.0);
-		float sum = 0;
-		for (double dz : {-sub, sub}) {
-			for (double dx : {-sub, sub}) {
-				sum += height->sample_world_river(world_x + dx, world_z + dz);
-			}
-		}
-		river_m = s < 256 ? std::min(river_m * 0.75f, sum * 0.25f) : sum * 0.25f;
-	}
-	float river_w = -river_m / 2.5f;
-	if (regional_enabled && s >= 256) {
-		river_w *= std::sqrt(128.0 / s);
-	}
-	if (river_w < 0.0f) {
-		river_w = 0.0f;
-	} else if (river_w > 1.0f) {
-		river_w = 1.0f;
-	}
-
+	float river_w = 0.0f;
 	float road_w = 0.0f;
 	float urban_w = 0.0f;
-	if (!surface_chunks.empty()) {
-		const int64_t cx = _floor_div(world_x, CHUNK_M);
-		const int64_t cz = _floor_div(world_z, CHUNK_M);
-		const int64_t lx = world_x - cx * CHUNK_M;
-		const int64_t lz = world_z - cz * CHUNK_M;
-		const int64_t ix = lx >> 2;
-		const int64_t iz = lz >> 2;
-
-		float base_road = 0.0f;
+	const auto river_at = [&](double x, double z) {
+		return height.is_valid() ? std::clamp(-height->sample_world_river(x, z) / 2.5f, 0.0f, 1.0f) : 0.0f;
+	};
+	const auto streamed_at = [&](int64_t x, int64_t z) {
+		const int64_t cx = _floor_div(x, CHUNK_M);
+		const int64_t cz = _floor_div(z, CHUNK_M);
 		const auto it = surface_chunks.find(SurfaceChunkKey{ cx, cz });
-		if (it != surface_chunks.end()) {
-			urban_w = it->second.urban_weight;
-			const int64_t idx = iz * 16 + ix;
-			if (idx >= 0 && idx < it->second.road.size()) {
-				base_road = it->second.road[idx];
-			}
+		if (it == surface_chunks.end()) {
+			return Vector2();
 		}
+		const int64_t ix = (x - cx * CHUNK_M) / 4;
+		const int64_t iz = (z - cz * CHUNK_M) / 4;
+		return Vector2(it->second.road[iz * 16 + ix], it->second.urban_weight);
+	};
 
-		if (s <= 2) {
-			const auto sample_grid = [&](int64_t p_gx, int64_t p_gz, float p_fallback) -> float {
-				const int64_t scx = _floor_div(p_gx, 16);
-				const int64_t scz = _floor_div(p_gz, 16);
-				const auto sit = surface_chunks.find(SurfaceChunkKey{ scx, scz });
-				if (sit == surface_chunks.end()) {
-					return p_fallback;
+	if (s < 8) {
+		river_w = river_at(world_x, world_z);
+		if (!surface_chunks.empty()) {
+			const int64_t x = 4 * _floor_div(world_x - 2, 4) + 2;
+			const int64_t z = 4 * _floor_div(world_z - 2, 4) + 2;
+			const double tx = (world_x - x) * 0.25;
+			const double tz = (world_z - z) * 0.25;
+			const Vector2 weights = streamed_at(x, z).lerp(streamed_at(x + 4, z), tx).lerp(
+					streamed_at(x, z + 4).lerp(streamed_at(x + 4, z + 4), tx), tz);
+			road_w = weights.x;
+			urban_w = weights.y;
+		}
+	} else {
+		// Integrate coverage over the texel rather than testing the lattice centre.
+		// Subpixel local details are omitted once their reference layer has faded.
+		if (s <= 512) {
+			for (int iz : {-1, 1}) {
+				for (int ix : {-1, 1}) {
+					river_w += river_at(world_x + s * ix * 0.28125, world_z + s * iz * 0.28125);
 				}
-				const int64_t six = p_gx - scx * 16;
-				const int64_t siz = p_gz - scz * 16;
-				const int64_t sidx = siz * 16 + six;
-				if (sidx < 0 || sidx >= sit->second.road.size()) {
-					return p_fallback;
+			}
+			river_w *= 0.25f * std::clamp((768.0f - s) / 640.0f, 0.0f, 1.0f);
+		}
+		if (s <= 32 && !surface_chunks.empty()) {
+			const int64_t step = std::max(int64_t(4), s / 4);
+			for (int64_t z = world_z - s / 2 + step / 2; z < world_z + s / 2; z += step) {
+				for (int64_t x = world_x - s / 2 + step / 2; x < world_x + s / 2; x += step) {
+					const Vector2 weights = streamed_at(x, z);
+					road_w += weights.x;
+					urban_w += weights.y;
 				}
-				return sit->second.road[sidx];
-			};
-			const double gx_f = ((double)world_x - 2.0) * 0.25;
-			const double gz_f = ((double)world_z - 2.0) * 0.25;
-			const int64_t g0x = (int64_t)std::floor(gx_f);
-			const int64_t g0z = (int64_t)std::floor(gz_f);
-			const float tx = (float)(gx_f - (double)g0x);
-			const float tz = (float)(gz_f - (double)g0z);
-			const float r00 = sample_grid(g0x, g0z, base_road);
-			const float r10 = sample_grid(g0x + 1, g0z, base_road);
-			const float r01 = sample_grid(g0x, g0z + 1, base_road);
-			const float r11 = sample_grid(g0x + 1, g0z + 1, base_road);
-			road_w = (r00 * (1.0f - tx) + r10 * tx) * (1.0f - tz) + (r01 * (1.0f - tx) + r11 * tx) * tz;
-		} else if (s == 4) {
-			road_w = base_road;
-		} else if (s == 8) {
-			road_w = base_road * 0.85f;
-		} else if (s == 16) {
-			road_w = base_road * 0.45f;
-		} else {
-			road_w = 0.0f;
+			}
+			const float inv_samples = float(step * step) / float(s * s);
+			road_w *= inv_samples;
+			urban_w *= inv_samples;
 		}
 	}
-	if (regional_enabled && regional_surface) {
+	if (regional_surface && (regional_enabled || s >= 32)) {
 		const auto [road, urban] = regional_surface->sample(world_x, world_z, s);
 		road_w = std::max(road_w, float(road));
 		urban_w = std::max(urban_w, float(urban));
@@ -316,10 +553,18 @@ void GigantTerrain::_eval_surface_cell(int64_t p_level, int64_t p_wx_cell, int64
 	r_rgba[0] = to_u8(road_w);
 	r_rgba[1] = to_u8(urban_w);
 	r_rgba[2] = to_u8(river_w);
-	float damage = world_core.is_valid() ?
-			std::abs(world_core->deltas().height_cm(world_x, world_z)) * 0.01f : 0.0f;
-	if (regional_enabled && world_core.is_valid()) {
-		damage = std::max(damage, world_core->deltas().macro_coverage(world_x, world_z, s));
+	// A: 0.55-1.0 turned soil inside a footprint, 0-0.45 the stain of its shock
+	// stain under the contact polygon (ADR-20 阶段 5 实施附录).
+	float damage = 0.0f;
+	if (world_core.is_valid()) {
+		const float coverage = world_core->deltas().footprint_coverage(world_x, world_z, double(s));
+		damage = 0.45f * coverage;
+		if (coverage > 0.95f) {
+			const float depth_m = std::abs(world_core->deltas().height_cm(world_x, world_z)) * 0.01f;
+			if (depth_m > 0.0f) {
+				damage = 0.55f + 0.45f * std::min(1.0f, depth_m / 1.2f);
+			}
+		}
 	}
 	r_rgba[3] = to_u8(damage);
 }
@@ -348,12 +593,15 @@ void GigantTerrain::_stamp_chunk_to_surface_tiles(int64_t p_chunk_x, int64_t p_c
 	const int64_t max_wz = p_chunk_z * CHUNK_M + CHUNK_M + 4;
 	for (int64_t l = 0; l < level_count; l++) {
 		const int64_t s = _spacing(l);
+		if (s > 32) {
+			continue;
+		}
 		const int64_t start_x = _start_cell_x(l);
 		const int64_t start_z = _start_cell_z(l);
-		const int64_t lo_x = std::max(start_x, _floor_div(min_wx, s));
-		const int64_t hi_x = std::min(start_x + 128, _floor_div(max_wx, s));
-		const int64_t lo_z = std::max(start_z, _floor_div(min_wz, s));
-		const int64_t hi_z = std::min(start_z + 128, _floor_div(max_wz, s));
+		const int64_t lo_x = std::max(start_x, _floor_div(min_wx - s / 2, s));
+		const int64_t hi_x = std::min(start_x + 128, _floor_div(max_wx + s / 2, s));
+		const int64_t lo_z = std::max(start_z, _floor_div(min_wz - s / 2, s));
+		const int64_t hi_z = std::min(start_z + 128, _floor_div(max_wz + s / 2, s));
 		if (lo_x > hi_x || lo_z > hi_z) {
 			continue;
 		}
@@ -375,12 +623,15 @@ void GigantTerrain::_full_regen_level(int64_t p_level) {
 	const int64_t start_x = _start_cell_x(p_level);
 	const int64_t start_z = _start_cell_z(p_level);
 	std::vector<float> &data = tile[(size_t)p_level];
+	std::vector<float> &relief = relief_tile[(size_t)p_level];
 	for (int64_t cz = 0; cz < TEX_N; cz++) {
 		const int64_t wz = start_z + cz;
 		for (int64_t cx = 0; cx < TEX_N; cx++) {
 			const int64_t wx = start_x + cx;
-			data[(size_t)(slot_index(wz) * TEX_N + slot_index(wx))] =
-					_sample_height(wx * s, wz * s, s);
+			const size_t slot = size_t(slot_index(wz) * TEX_N + slot_index(wx));
+			float relief_m = 0.0f;
+			data[slot] = _sample_height(wx * s, wz * s, s, &relief_m);
+			relief[slot] = relief_m;
 		}
 	}
 	_publish_tile(p_level);
@@ -497,7 +748,7 @@ void GigantTerrain::_build_level(int64_t p_level, const Ref<Shader> &p_shader) {
 	nrm_arr.resize((int64_t)positions.size());
 	for (size_t i = 0; i < positions.size(); i++) {
 		pos_arr.set((int64_t)i, positions[i]);
-		nrm_arr.set((int64_t)i, Vector3(0.0f, 1.0f, 0.0f)); // 真实法线由片元导数计算
+		nrm_arr.set((int64_t)i, Vector3(0.0f, 1.0f, 0.0f)); // 位移后由高度中心差分更新
 	}
 	idx_arr.resize((int64_t)indices.size());
 	for (size_t i = 0; i < indices.size(); i++) {
@@ -527,7 +778,7 @@ void GigantTerrain::_build_level(int64_t p_level, const Ref<Shader> &p_shader) {
 	mat->set_shader_parameter("u_layer1_albedo", Vector3(0.165, 0.115, 0.055)); // 丘陵台地坡面
 	mat->set_shader_parameter("u_layer2_albedo", Vector3(0.145, 0.135, 0.125)); // 山脊岩
 	mat->set_shader_parameter("u_layer3_albedo", Vector3(0.028, 0.030, 0.035)); // 道路沥青主色
-	mat->set_shader_parameter("u_urban_albedo", Vector3(0.240, 0.230, 0.210)); // 城市水泥硬化基底
+	mat->set_shader_parameter("u_urban_albedo", Vector3(0.270, 0.240, 0.198)); // 城市水泥硬化基底
 	mat->set_shader_parameter("u_river_sand_albedo", Vector3(0.280, 0.220, 0.125)); // 浅滩砂砾岸线
 	mat->set_shader_parameter("u_river_water_albedo", Vector3(0.025, 0.115, 0.185)); // 浅滩河水
 	mat->set_shader_parameter("u_layer3_control", Vector4(0.0, 0.0, 0.0, 0.0));
@@ -569,6 +820,8 @@ bool GigantTerrain::setup(int64_t p_world_seed, const Ref<Shader> &p_shader,
 	textures.resize((size_t)level_count);
 	images.resize((size_t)level_count);
 	tile.resize((size_t)level_count);
+	relief_tile.resize((size_t)level_count);
+	relief_textures.resize((size_t)level_count);
 	surface_textures.resize((size_t)level_count);
 	surface_images.resize((size_t)level_count);
 	surface_tile.resize((size_t)level_count);
@@ -592,6 +845,7 @@ bool GigantTerrain::setup(int64_t p_world_seed, const Ref<Shader> &p_shader,
 
 	for (int64_t l = 0; l < level_count; l++) {
 		tile[(size_t)l].resize((size_t)(TEX_N * TEX_N), 0.0f);
+		relief_tile[(size_t)l].assign((size_t)(TEX_N * TEX_N), 0.0f);
 		surface_tile[(size_t)l].assign((size_t)(TEX_N * TEX_N * 4), 0);
 	}
 	for (int64_t l = 0; l < level_count; l++) {
@@ -702,8 +956,9 @@ Dictionary GigantTerrain::set_camera_global(int64_t p_chunk_x, int64_t p_chunk_z
 		const auto recompute_cell = [&](int64_t p_wx, int64_t p_wz) {
 			const int64_t sx = slot_index(p_wx);
 			const int64_t sz = slot_index(p_wz);
-			data[(size_t)(sz * TEX_N + sx)] =
-					_sample_height(p_wx * s, p_wz * s, s);
+			float relief_m = 0.0f;
+			data[(size_t)(sz * TEX_N + sx)] = _sample_height(p_wx * s, p_wz * s, s, &relief_m);
+			relief_tile[(size_t)l][(size_t)(sz * TEX_N + sx)] = relief_m;
 			if (do_surface) {
 				_eval_surface_cell(l, p_wx, p_wz, &sdata[(size_t)((sz * TEX_N + sx) * 4)]);
 			}
@@ -775,8 +1030,12 @@ Dictionary GigantTerrain::on_origin_shifted(const Vector3 &p_offset) {
 	origin_chunk_z = _floor_div((int64_t)std::floor(ogz), CHUNK_M);
 	origin_off_x = ogx - (double)(origin_chunk_x * CHUNK_M);
 	origin_off_z = ogz - (double)(origin_chunk_z * CHUNK_M);
+	_bind_regional_atlas_origin();
 	for (int64_t l = 0; l < level_count; l++) {
 		_update_node_position(l);
+		if (relief_focus_valid) {
+			_update_relief_uniforms(l);
+		}
 	}
 	origin_shifts += 1;
 	const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -791,24 +1050,31 @@ Dictionary GigantTerrain::on_origin_shifted(const Vector3 &p_offset) {
 	return out;
 }
 
-float GigantTerrain::_sample_height(int64_t p_wx, int64_t p_wz, int64_t p_spacing) const {
+float GigantTerrain::_sample_height(int64_t p_wx, int64_t p_wz, int64_t p_spacing, float *r_relief) const {
 	if (world_core.is_null()) {
 		return height->sample_world(double(p_wx), double(p_wz));
 	}
 	float ground;
+	double relief = 0.0;
 	if (p_spacing >= 256) {
 		// Area-filter the procedural ground so the macro rings cannot fall
 		// entirely on integer lattice zeros. Keep damage at its world position.
 		const double delta = std::min(p_spacing * 0.27, 977.0);
 		float sum = 0.0f;
-		for (double dz : {-delta, delta}) {
-			for (double dx : {-delta, delta}) {
-				sum += height->sample_world_base(p_wx + dx, p_wz + dz);
+		for (double dz : { -delta, delta }) {
+			for (double dx : { -delta, delta }) {
+				double sample_relief = 0.0;
+				sum += height->sample_world_with_relief(p_wx + dx, p_wz + dz, sample_relief);
+				relief += sample_relief;
 			}
 		}
 		ground = sum * 0.25f;
+		relief *= 0.25;
 	} else {
-		ground = height->sample_world_base(p_wx, p_wz);
+		ground = height->sample_world_with_relief(double(p_wx), double(p_wz), relief);
+	}
+	if (r_relief != nullptr) {
+		*r_relief = float(relief);
 	}
 	return ground + world_core->deltas().height_cm(p_wx, p_wz) * 0.01f;
 }
@@ -832,15 +1098,54 @@ void GigantTerrain::set_world_core(const Ref<GigantWorldCore> &p_core) {
 
 void GigantTerrain::set_regional_city_surface(const Ref<GigantCityGenerator> &p_city, bool p_enabled) {
 	const bool enabled = p_enabled && p_city.is_valid();
-	if (enabled == regional_enabled && (!enabled || regional_city == p_city)) {
+	if (enabled == regional_enabled && regional_city == p_city) {
 		return;
 	}
 	regional_enabled = enabled;
-	if (enabled && regional_city != p_city) {
+	if (p_city.is_valid() && regional_city != p_city) {
+		regional_atlas.unref();
 		regional_city = p_city;
 		regional_surface = std::make_unique<GigantCityGenerator::SurfaceQuery>(*p_city.ptr());
 	}
 	regional_dirty = (1 << level_count) - 1;
+}
+
+void GigantTerrain::_update_regional_atlas() {
+	if (!regional_surface) {
+		return;
+	}
+	constexpr int snap = REGIONAL_SIZE_M / 4;
+	const int64_t x = int64_t(std::floor(cam_gx / snap + 0.5)) * snap;
+	const int64_t z = int64_t(std::floor(cam_gz / snap + 0.5)) * snap;
+	if (regional_atlas.is_valid() && x == regional_center_x && z == regional_center_z) {
+		return;
+	}
+	regional_center_x = x;
+	regional_center_z = z;
+	const auto pixels = regional_surface->rasterize(x - REGIONAL_SIZE_M / 2, z - REGIONAL_SIZE_M / 2,
+			REGIONAL_PIXELS, REGIONAL_STEP_M);
+	const Ref<Image> image = Image::create_from_data(REGIONAL_PIXELS, REGIONAL_PIXELS, false, Image::FORMAT_RG8, pixels);
+	if (regional_atlas.is_null()) {
+		regional_atlas = ImageTexture::create_from_image(image);
+		for (const auto &material : materials) {
+			material->set_shader_parameter("u_regional_map", regional_atlas);
+			material->set_shader_parameter("u_regional_extent", REGIONAL_SIZE_M);
+		}
+	} else {
+		regional_atlas->update(image);
+	}
+	_bind_regional_atlas_origin();
+}
+
+void GigantTerrain::_bind_regional_atlas_origin() {
+	if (regional_atlas.is_null()) {
+		return;
+	}
+	const Vector2 center(double(regional_center_x) - (double(origin_chunk_x) * CHUNK_M + origin_off_x),
+			double(regional_center_z) - (double(origin_chunk_z) * CHUNK_M + origin_off_z));
+	for (const auto &material : materials) {
+		material->set_shader_parameter("u_regional_center", center);
+	}
 }
 
 void GigantTerrain::clear_streamed_surface_control() {
@@ -855,16 +1160,19 @@ int64_t GigantTerrain::apply_crater_changes(const Array &p_impacts) {
 		return 0;
 	}
 	struct PatchBounds { Vector2i min, max; };
-	struct MacroBounds { double x, z, radius; };
+	struct ImpactBounds { double x, z, radius; bool has_macro_surface; };
 	std::unordered_map<gigant::ChunkCoord, PatchBounds, gigant::ChunkHash> changed;
-	std::vector<MacroBounds> macro_bounds;
+	std::vector<ImpactBounds> outlines;
 	for (int64_t i = 0; i < p_impacts.size(); ++i) {
 		const Dictionary event = p_impacts[i];
-		const double radius = event.get("macro_radius_m", 0.0);
+		const double macro = event.get("macro_radius_m", 0.0);
+		const double length = event.get("footprint_length_m", 0.0);
+		const double width = event.get("footprint_width_m", 0.0);
+		const double radius = std::max(macro, std::hypot(length, width) * 0.5);
 		if (radius > 0.0) {
 			const Vector3 offset = event["offset"];
-			macro_bounds.push_back({double(event["chunk_x"]) * CHUNK_M + offset.x,
-					double(event["chunk_z"]) * CHUNK_M + offset.z, radius});
+			outlines.push_back({double(event["chunk_x"]) * CHUNK_M + offset.x,
+					double(event["chunk_z"]) * CHUNK_M + offset.z, radius, macro > 0.0});
 		}
 		const Array chunks = event["terrain_chunks"];
 		for (int64_t j = 0; j < chunks.size(); ++j) {
@@ -884,7 +1192,7 @@ int64_t GigantTerrain::apply_crater_changes(const Array &p_impacts) {
 		const int64_t start_x = _start_cell_x(l);
 		const int64_t start_z = _start_cell_z(l);
 		const int64_t before = touched;
-		const auto refresh = [&](double min_x, double min_z, double max_x, double max_z) {
+		const auto refresh = [&](double min_x, double min_z, double max_x, double max_z, bool update_height) {
 			const int64_t lo_x = std::max(start_x, int64_t(std::ceil(min_x / s)));
 			const int64_t hi_x = std::min(start_x + TEX_N - 1, int64_t(std::floor(max_x / s)));
 			const int64_t lo_z = std::max(start_z, int64_t(std::ceil(min_z / s)));
@@ -892,7 +1200,9 @@ int64_t GigantTerrain::apply_crater_changes(const Array &p_impacts) {
 			for (int64_t z = lo_z; z <= hi_z; ++z) {
 				for (int64_t x = lo_x; x <= hi_x; ++x) {
 					const size_t slot = size_t(slot_index(z) * TEX_N + slot_index(x));
-					tile[l][slot] = _sample_height(x * s, z * s, s);
+					if (update_height) {
+						tile[l][slot] = _sample_height(x * s, z * s, s, &relief_tile[l][slot]);
+					}
 					_eval_surface_cell(l, x, z, &surface_tile[l][slot * 4]);
 					++touched;
 				}
@@ -901,11 +1211,11 @@ int64_t GigantTerrain::apply_crater_changes(const Array &p_impacts) {
 		for (const auto &[key, bounds] : changed) {
 			const int64_t wx = key.x * CHUNK_M;
 			const int64_t wz = key.z * CHUNK_M;
-			refresh(wx + bounds.min.x, wz + bounds.min.y, wx + bounds.max.x, wz + bounds.max.y);
+			refresh(wx + bounds.min.x, wz + bounds.min.y, wx + bounds.max.x, wz + bounds.max.y, true);
 		}
-		for (const auto &bounds : macro_bounds) {
+		for (const auto &bounds : outlines) {
 			const double radius = bounds.radius + 0.5 * s;
-			refresh(bounds.x - radius, bounds.z - radius, bounds.x + radius, bounds.z + radius);
+			refresh(bounds.x - radius, bounds.z - radius, bounds.x + radius, bounds.z + radius, bounds.has_macro_surface);
 		}
 		if (touched != before) {
 			_publish_tile(l);
@@ -1076,13 +1386,23 @@ Dictionary GigantTerrain::verify_consistency(int64_t p_samples_per_level) const 
 			const int64_t wx = start_x + (k * 37) % TEX_N;
 			const int64_t wz = start_z + (k * 53) % TEX_N;
 			const float got = data[(size_t)(slot_index(wz) * TEX_N + slot_index(wx))];
-			const float expect = _sample_height(wx * s, wz * s, s);
+			float relief_m = 0.0f;
+			const float expect = _sample_height(wx * s, wz * s, s, &relief_m);
 			checked++;
 			if (got != expect) { // 按位一致合同（同一求值路径，必须精确相等）
 				mismatched++;
 				if (errors.size() < 8) {
 					errors.push_back(String("L") + _i(l) + " cell (" + _i(wx) + "," + _i(wz) + ") stored "
 							+ String::num(got, 6) + " != recompute " + String::num(expect, 6));
+				}
+			}
+			// Relief is verified alongside each height sample; it does not add to the count.
+			const float relief_got = relief_tile[(size_t)l][(size_t)(slot_index(wz) * TEX_N + slot_index(wx))];
+			if (relief_got != relief_m) {
+				mismatched++;
+				if (errors.size() < 8) {
+					errors.push_back(String("L") + _i(l) + " relief (" + _i(wx) + "," + _i(wz) + ") stored "
+							+ String::num(relief_got, 6) + " != recompute " + String::num(relief_m, 6));
 				}
 			}
 		}
@@ -1163,6 +1483,11 @@ Dictionary GigantTerrain::get_stats() const {
 	out["vram_bytes"] = level_count * TEX_N * TEX_N * 4;
 	out["surface_vram_bytes"] = level_count * TEX_N * TEX_N * 4;
 	out["surface_control_enabled"] = surface_control_enabled;
+	out["relief_scale"] = relief_scale;
+	out["macro_blend"] = macro_blend;
+	out["giant_shadow"] = shadow_active;
+	out["relief_vram_bytes"] = level_count * TEX_N * TEX_N * 4;
+	out["regional_vram_bytes"] = regional_atlas.is_valid() ? REGIONAL_PIXELS * REGIONAL_PIXELS * 2 : 0;
 	out["regional_city_surface"] = regional_enabled;
 	out["pending_surface_levels"] = int64_t(regional_dirty);
 	out["surface_chunks"] = (int64_t)surface_chunks.size();
@@ -1202,8 +1527,13 @@ bool GigantTerrain::set_chunk_surface_control(int64_t p_chunk_x, int64_t p_chunk
 	SurfaceChunkData sc;
 	sc.road = p_surface_16x16;
 	sc.urban_weight = p_urban_weight < 0.0f ? 0.0f : (p_urban_weight > 1.0f ? 1.0f : p_urban_weight);
-	surface_chunks[SurfaceChunkKey{ p_chunk_x, p_chunk_z }] = std::move(sc);
-	_stamp_chunk_to_surface_tiles(p_chunk_x, p_chunk_z);
+	const SurfaceChunkKey key{ p_chunk_x, p_chunk_z };
+	const auto previous = surface_chunks.find(key);
+	if (previous == surface_chunks.end() || previous->second.urban_weight != sc.urban_weight ||
+			previous->second.road != sc.road) {
+		surface_chunks[key] = std::move(sc);
+		_stamp_chunk_to_surface_tiles(p_chunk_x, p_chunk_z);
+	}
 	if (p_flush_now) {
 		flush_surface_control();
 	}
@@ -1295,6 +1625,18 @@ void GigantTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_layer3_control", "level"), &GigantTerrain::get_layer3_control);
 	ClassDB::bind_method(D_METHOD("sample_height_global", "chunk_x", "chunk_z", "offset"),
 			&GigantTerrain::sample_height_global);
+	ClassDB::bind_method(D_METHOD("surface_height", "wx", "wz"), &GigantTerrain::surface_height);
+	ClassDB::bind_method(D_METHOD("surface_spacing", "wx", "wz"), &GigantTerrain::surface_spacing);
+	ClassDB::bind_method(D_METHOD("set_horizon_far", "distance"), &GigantTerrain::set_horizon_far);
+	ClassDB::bind_method(D_METHOD("set_macro_blend", "blend"), &GigantTerrain::set_macro_blend);
+	ClassDB::bind_method(D_METHOD("set_giant_shadow", "mask", "center", "u", "v", "strength"),
+			&GigantTerrain::set_giant_shadow);
+	ClassDB::bind_method(D_METHOD("set_relief_scale", "scale"), &GigantTerrain::set_relief_scale);
+	ClassDB::bind_method(D_METHOD("set_relief_focus", "wx", "wz", "inner_m", "outer_m"),
+			&GigantTerrain::set_relief_focus);
+	ClassDB::bind_method(D_METHOD("get_relief_scale"), &GigantTerrain::get_relief_scale);
+	ClassDB::bind_method(D_METHOD("is_initialized"), &GigantTerrain::is_initialized);
+	ClassDB::bind_method(D_METHOD("get_base_level"), &GigantTerrain::get_base_level);
 	ClassDB::bind_method(D_METHOD("read_slot", "level", "slot_x", "slot_z"), &GigantTerrain::read_slot);
 	ClassDB::bind_static_method("GigantTerrain", D_METHOD("slot_index", "world_cell"), &GigantTerrain::slot_index);
 	ClassDB::bind_method(D_METHOD("get_level_stats", "level"), &GigantTerrain::get_level_stats);

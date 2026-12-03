@@ -160,13 +160,13 @@ func enter_round(role: int) -> void:
 	_choice.hide()
 	_hud.show()
 	_action_row.visible = touch_controls
-	_touch_buttons[&"camera"].visible = role == 1
+	_touch_buttons[&"camera"].visible = true
 	for action in [&"down", &"sit", &"up"]:
 		_touch_buttons[action].visible = role == 2
 	if role == 1:
 		_hint.text = "左侧移动 · 右侧拖动" if touch_controls else "WASD 移动 · V 切换视角 · Esc 释放鼠标"
 	else:
-		_hint.text = "左侧移动 · 右侧拖动" if touch_controls else "WASD 移动 · Q / E 切档 · 空格 坐下 / 起身 · Esc 释放鼠标"
+		_hint.text = "左侧移动 · 右侧拖动" if touch_controls else "WASD 移动 · V 切换视角 · Q / E 切档 · 空格 坐下 / 起身 · Esc 释放鼠标"
 
 
 func consume_touch_press(point: Vector2) -> bool:
@@ -196,11 +196,11 @@ func update_human(third_person: bool) -> void:
 	_readout.text = "人类  ·  1.8 m  /  %s" % ("第三人称" if third_person else "第一人称")
 
 
-func update_giant(state: Dictionary) -> void:
+func update_giant(state: Dictionary, third_person: bool) -> void:
 	var tier := int(state["tier"])
 	var changing := bool(state["attack_locked"])
 	var walking: bool = state["action"] == GigantGiantSimulation.WALKING
-	_readout.text = "巨人  ·  %d m" % int(state["height_m"])
+	_readout.text = "巨人  ·  %d m  /  %s" % [int(state["height_m"]), "第三人称" if third_person else "第一人称"]
 	if changing:
 		_readout.text += "  →  %d m" % int(state["target_height_m"])
 	_touch_buttons[&"down"].disabled = changing or tier == 0

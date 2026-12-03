@@ -2,6 +2,7 @@
 #define GIGANT_CITY_H
 
 #include <godot_cpp/classes/ref_counted.hpp>
+#include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/classes/ref.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
@@ -233,13 +234,18 @@ public:
 	explicit SurfaceQuery(const GigantCityGenerator &p_city) : city(p_city) {}
 	std::pair<double, double> sample(int64_t p_wx, int64_t p_wz, int64_t p_spacing);
 
+	// Sparse L1 raster for distant coverage at a fixed world resolution.
+	PackedByteArray rasterize(int64_t p_min_x, int64_t p_min_z, int p_size, int p_spacing) const;
+
 private:
 	struct Region {
 		std::vector<CityAnchor> cities;
 		std::vector<Corridor> corridors;
 	};
+	const CityAnchor &anchor_for(gigant::ChunkCoord p_cell);
 	const GigantCityGenerator &city;
 	std::unordered_map<gigant::ChunkCoord, Region, gigant::ChunkHash> regions;
+	std::unordered_map<gigant::ChunkCoord, CityAnchor, gigant::ChunkHash> anchors;
 };
 
 } // namespace godot

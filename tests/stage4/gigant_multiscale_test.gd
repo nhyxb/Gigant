@@ -109,11 +109,9 @@ func _check_view(sandbox: Sandbox, initial: Dictionary, tier: int, previous: Vec
 	var corner := sqrt(1.0 + h * h * (1.0 + pow(size.x / size.y, 2.0)))
 	var height_m := float(GigantGiantSimulation.get_profile(tier).height_m)
 	var eye_height := camera.global_position.y - world.ground_at(camera.global_position)
-	var xz := camera.global_position - sandbox.giant.global_position
-	var offset := Vector2(xz.x, xz.z).length()
 	_expect(stats.base_level > previous.x and camera.near > previous.y and camera.far > previous.z,
 			"clipmap base and both camera planes grow at %.0f m" % height_m)
-	_expect(camera.far * corner + offset <= float(stats.coverage_radius_m) + 1.0 and camera.far > eye_height * 3.0,
+	_expect(camera.far * corner <= float(stats.coverage_radius_m) + 1.0 and camera.far > eye_height * 3.0,
 			"all far-frustum corners fit within the terrain coverage at %.0f m" % height_m)
 	for key in ["levels", "vertices", "triangles", "vram_bytes", "surface_vram_bytes"]:
 		_expect(stats[key] == initial[key], "fixed GPU budget for %s" % key)
@@ -147,23 +145,21 @@ func _find_home(sandbox: Sandbox) -> Dictionary:
 
 func _check_view_above_last_tier(sandbox: Sandbox, previous: Vector3) -> void:
 	var world := sandbox.world
-	var actor := sandbox.giant.global_position
 	var original := sandbox.camera.global_position
 	var before := world.terrain.get_stats()
 	world.origin.update_reference_position(original)
 	_expect(world.terrain.get_stats().origin_shifts == int(before.origin_shifts) + 1 and
 			world.terrain.get_stats().base_level == before.base_level and world.terrain.verify_consistency(256).ok,
 			"origin shift leaves high-scale window samples and logical base intact")
-	actor = sandbox.giant.global_position
 	original = sandbox.camera.global_position
 	sandbox.camera.global_position = original + Vector3.UP * 40000.0
 	for frame in 4:
-		world.update_view(actor, sandbox.camera, 51200.0)
+		world.update_view(sandbox.giant, sandbox.camera, sandbox.camera.global_transform, 51200.0)
 	_expect(sandbox.camera.near > previous.y and sandbox.camera.far > previous.z and
 			world.terrain.get_stats().base_level > previous.x, "the horizon follows an eye above the tallest body")
 	sandbox.camera.global_position = original
 	for frame in 4:
-		world.update_view(actor, sandbox.camera, 51200.0)
+		world.update_view(sandbox.giant, sandbox.camera, sandbox.camera.global_transform, 51200.0)
 
 
 func _check_macro_stamp(sandbox: Sandbox, building: Dictionary) -> void:
@@ -192,18 +188,24 @@ func _check_macro_stamp(sandbox: Sandbox, building: Dictionary) -> void:
 		var level := world.terrain.get_level_stats(l)
 		var x := roundi(wx / float(level.spacing))
 		var z := roundi(wz / float(level.spacing))
-		if x >= int(level.start_cell_x) and x <= int(level.start_cell_x) + 128 and +				z >= int(level.start_cell_z) and z <= int(level.start_cell_z) + 128:
+		if (x >= int(level.start_cell_x) and x <= int(level.start_cell_x) + 128 and
+				z >= int(level.start_cell_z) and z <= int(level.start_cell_z) + 128):
 			var mask := world.terrain.read_surface_slot(l, posmod(x, 129), posmod(z, 129))
 			colored = colored or mask.a > 0.1
 			painted_city = painted_city or mask.g > 0.1
 	_expect(colored and painted_city, "the active terrain mask shows both the regional city and macro damage")
 	var has_road := false
 	var has_river := false
-	for z in 129:
-		for x in 129:
-			var mask := world.terrain.read_surface_slot(0, x, z)
-			has_road = has_road or mask.r > 0.1
-			has_river = has_river or mask.b > 0.1
+	# The camera-centred fine window can sit outside the spawn city at 51.2 km.
+	# Test the road and water channels across the full set of visible windows.
+	for level in world.terrain.get_level_count():
+		for z in 129:
+			for x in 129:
+				var mask := world.terrain.read_surface_slot(level, x, z)
+				has_road = has_road or mask.r > 0.1
+				has_river = has_river or mask.b > 0.1
+			if has_road and has_river:
+				break
 		if has_road and has_river:
 			break
 	_expect(has_road and has_river, "regional surface includes actual roads and river control")

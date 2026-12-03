@@ -64,6 +64,9 @@ public:
 	bool is_destroyed(int64_t p_cx, int64_t p_cz, int64_t p_id) const;
 	std::vector<uint64_t> destroyed_ids(gigant::ChunkCoord p_key) const;
 	Dictionary get_chunk_delta(int64_t p_cx, int64_t p_cz) const;
+	/// Vector outline of one contact: { chunk_x, chunk_z, offset_x_cm, offset_z_cm,
+	/// yaw, length_m, width_m, side, height_m, damage, shock_radius_m }.
+	Dictionary get_footprint(int64_t p_id) const;
 	double height_delta(double p_x, double p_z) const { return core.store.sample(p_x, p_z); }
 	const gigant::MemoryDeltaStore &deltas() const { return core.store; }
 

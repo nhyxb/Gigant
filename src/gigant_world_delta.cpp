@@ -6,17 +6,86 @@
 
 namespace gigant {
 
-namespace {
-
-int64_t coarse_cell(int64_t chunk, int64_t size) {
-	return chunk / size - (chunk % size < 0);
+ContactOutline::ContactOutline(double p_width, double p_length, double p_cos, double p_sin) {
+	for (size_t i = 0; i < CORNERS.size(); ++i) {
+		const auto &corner = CORNERS[i];
+		const double x = corner.x * p_width;
+		const double z = corner.z * p_length;
+		const Point p{x * p_cos + z * p_sin, z * p_cos - x * p_sin};
+		vertices[i] = p;
+		left = std::min(left, p.x);
+		right = std::max(right, p.x);
+		top = std::min(top, p.z);
+		bottom = std::max(bottom, p.z);
+	}
 }
 
-} // namespace
+bool ContactOutline::intersects_box(Point center, double hw, double hd) const {
+	if (center.x + hw < left || center.x - hw > right ||
+			center.z + hd < top || center.z - hd > bottom) {
+		return false;
+	}
+	for (size_t i = 0; i < vertices.size(); ++i) {
+		const Point a = vertices[i];
+		const Point b = vertices[(i + 1) % vertices.size()];
+		const Point inward{a.z - b.z, b.x - a.x};
+		const double offset = (center.x - a.x) * inward.x + (center.z - a.z) * inward.z;
+		if (offset + hw * std::abs(inward.x) + hd * std::abs(inward.z) < 0.0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+double ContactOutline::square_coverage(Point center, double size) const {
+	const double half = size * 0.5;
+	if (!intersects_box(center, half, half)) {
+		return 0.0;
+	}
+	// Clip the convex outline against the four texel edges. A partial square
+	// retains its actual covered area even when its centre misses the footprint.
+	std::array<Point, 12> clipped, scratch;
+	std::copy(vertices.begin(), vertices.end(), clipped.begin());
+	size_t count = vertices.size();
+	const auto clip = [&](auto signed_distance) {
+		if (count == 0) {
+			return;
+		}
+		size_t written = 0;
+		Point prev = clipped[count - 1];
+		double prev_d = signed_distance(prev);
+		for (size_t i = 0; i < count; ++i) {
+			const Point p = clipped[i];
+			const double d = signed_distance(p);
+			if ((d < 0.0 && prev_d > 0.0) || (d > 0.0 && prev_d < 0.0)) {
+				const double t = prev_d / (prev_d - d);
+				scratch[written++] = {prev.x + t * (p.x - prev.x), prev.z + t * (p.z - prev.z)};
+			}
+			if (d >= 0.0) {
+				scratch[written++] = p;
+			}
+			prev = p;
+			prev_d = d;
+		}
+		std::copy_n(scratch.begin(), written, clipped.begin());
+		count = written;
+	};
+	clip([&](Point p) { return half + p.x - center.x; });
+	clip([&](Point p) { return half - p.x + center.x; });
+	clip([&](Point p) { return half + p.z - center.z; });
+	clip([&](Point p) { return half - p.z + center.z; });
+	double twice_area = 0.0;
+	for (size_t i = 0; i < count; ++i) {
+		const Point a = clipped[i];
+		const Point b = clipped[(i + 1) % count];
+		twice_area += (a.x - center.x) * (b.z - center.z) - (b.x - center.x) * (a.z - center.z);
+	}
+	return std::clamp(twice_area * 0.5 / (size * size), 0.0, 1.0);
+}
 
 double MacroStamp::index_radius() const {
-	// Rotated damage outline plus the largest building half diagonal.
-	return std::max(shock, std::hypot(width + height * 0.14, length + height * 0.14) * 0.5) + 33.0;
+	// Preserve the original narrow raised terrain rim and the building query margin.
+	return std::max(outline_radius(), std::max(width, length) * 0.60) + 33.0;
 }
 
 int16_t MacroStamp::height_cm(double wx, double wz) const {
@@ -42,15 +111,21 @@ int16_t MemoryDeltaStore::combine_height(int16_t a, int16_t b) {
 	return a < 0 || b < 0 ? std::min(a, b) : std::max(a, b);
 }
 
-bool MemoryDeltaStore::commit_macro(const MacroStamp &stamp) {
+bool MemoryDeltaStore::commit_footprint(const MacroStamp &stamp) {
 	if (!stamps.emplace(stamp.id, stamp).second) {
 		return false;
 	}
 	const double radius = stamp.index_radius();
+	widest_reach = std::max(widest_reach, radius);
+	std::vector<StampBucket> &index = stamp.damage ? stamp_index : outline_index;
+	if (stamp.damage) {
+		++damage_stamps;
+	}
 	const ChunkCoord lo{int64_t(std::floor((stamp.x() - radius) / SIDE)),
 			int64_t(std::floor((stamp.z() - radius) / SIDE))};
 	const ChunkCoord hi{int64_t(std::floor((stamp.x() + radius) / SIDE)),
 			int64_t(std::floor((stamp.z() + radius) / SIDE))};
+	// The cell width holds the whole outline, so each stamp lands in at most four cells.
 	const int64_t span = std::max(hi.x - lo.x, hi.z - lo.z) + 1;
 	int64_t size = 1;
 	size_t level = 0;
@@ -58,16 +133,19 @@ bool MemoryDeltaStore::commit_macro(const MacroStamp &stamp) {
 		size *= 2;
 		++level;
 	}
-	if (level >= stamp_index.size()) {
-		stamp_index.resize(level + 1);
+	if (level >= index.size()) {
+		index.resize(level + 1);
 	}
 	for (int64_t z = coarse_cell(lo.z, size); z <= coarse_cell(hi.z, size); ++z) {
 		for (int64_t x = coarse_cell(lo.x, size); x <= coarse_cell(hi.x, size); ++x) {
-			stamp_index[level][{x, z}].push_back(stamp.id);
-			++index_entries;
+			index[level][{x, z}].push_back(stamp.id);
+			// The published count describes damage stamps only.
+			if (stamp.damage) {
+				++index_entries;
+			}
 		}
 	}
-	if (sink) {
+	if (stamp.damage && sink) {
 		sink->commit_macro(metadata, stamp);
 	}
 	return true;
@@ -97,47 +175,50 @@ std::vector<const MacroStamp *> MemoryDeltaStore::macro_candidates(ChunkCoord ke
 	return result;
 }
 
-float MemoryDeltaStore::macro_coverage(double wx, double wz, double spacing) const {
-	const double half = spacing * 0.5;
-	const ChunkCoord lo{int64_t(std::floor((wx - half) / SIDE)), int64_t(std::floor((wz - half) / SIDE))};
-	const ChunkCoord hi{int64_t(std::floor((wx + half) / SIDE)), int64_t(std::floor((wz + half) / SIDE))};
-	double coverage = 0.0;
+const MacroStamp *MemoryDeltaStore::footprint(uint64_t p_id) const {
+	const auto it = stamps.find(p_id);
+	return it == stamps.end() ? nullptr : &it->second;
+}
+
+std::vector<const MacroStamp *> MemoryDeltaStore::footprints_in_region(double p_wx, double p_wz,
+		double p_radius) const {
+	std::vector<const MacroStamp *> result;
+	if (stamps.empty()) {
+		return result;
+	}
+	const double reach = widest_reach;
+	const ChunkCoord lo{int64_t(std::floor((p_wx - p_radius - reach) / SIDE)),
+			int64_t(std::floor((p_wz - p_radius - reach) / SIDE))};
+	const ChunkCoord hi{int64_t(std::floor((p_wx + p_radius + reach) / SIDE)),
+			int64_t(std::floor((p_wz + p_radius + reach) / SIDE))};
+	// A stamp that spans several coarse cells is reached through each of them.
+	std::unordered_set<uint64_t> seen;
 	const auto merge = [&](const std::vector<uint64_t> &ids) {
 		for (uint64_t id : ids) {
-			const auto &stamp = stamps.at(id);
-			const double dx = std::max(0.0, std::abs(stamp.x() - wx) - half);
-			const double dz = std::max(0.0, std::abs(stamp.z() - wz) - half);
-			const double shock = 1.0 - std::hypot(dx, dz) / stamp.shock;
-			if (shock > 0.0) {
-				const double area = std::min(1.0, 2.0 * stamp.shock / spacing);
-				coverage = std::max(coverage, std::min(1.0, shock * 1.8) * area);
+			if (!seen.insert(id).second) {
+				continue;
+			}
+			const MacroStamp &stamp = stamps.at(id);
+			const double dx = std::max(0.0, std::abs(stamp.x() - p_wx) - stamp.index_radius());
+			const double dz = std::max(0.0, std::abs(stamp.z() - p_wz) - stamp.index_radius());
+			if (dx * dx + dz * dz <= p_radius * p_radius) {
+				result.push_back(&stamp);
 			}
 		}
 	};
-	int64_t size = 1;
-	for (const auto &level : stamp_index) {
-		const int64_t x0 = coarse_cell(lo.x, size);
-		const int64_t z0 = coarse_cell(lo.z, size);
-		const int64_t x1 = coarse_cell(hi.x, size);
-		const int64_t z1 = coarse_cell(hi.z, size);
-		if (uint64_t(x1 - x0 + 1) * uint64_t(z1 - z0 + 1) > level.size()) {
-			for (const auto &[key, ids] : level) {
-				if (x0 <= key.x && key.x <= x1 && z0 <= key.z && key.z <= z1) {
-					merge(ids);
-				}
-			}
-		} else {
-			for (int64_t z = z0; z <= z1; ++z) {
-				for (int64_t x = x0; x <= x1; ++x) {
-					const auto found = level.find({x, z});
-					if (found != level.end()) {
-						merge(found->second);
-					}
-				}
-			}
+	_scan_index(stamp_index, lo, hi, merge);
+	_scan_index(outline_index, lo, hi, merge);
+	return result;
+}
+
+float MemoryDeltaStore::footprint_coverage(double p_wx, double p_wz, double p_spacing) const {
+	double coverage = 0.0;
+	for_each_stamp_near(p_wx, p_wz, p_spacing, [&](const MacroStamp &stamp) {
+		if (coverage < 1.0) {
+			coverage = std::max(coverage, stamp.outline().square_coverage(
+					{p_wx - stamp.x(), p_wz - stamp.z()}, p_spacing));
 		}
-		size *= 2;
-	}
+	});
 	return float(coverage);
 }
 

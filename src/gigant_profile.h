@@ -67,6 +67,14 @@ public:
 	int64_t get_decal_max_on_screen() const;
 	double get_decal_near_max_radius_m() const;
 
+	// ---- 阶段 4 表现层（ADR-20 表现层附录 §2 / §4 / §5）----
+	// 可选的 effects 段；缺省值按 1.8 m 至 400 m 档的近景给出。
+	int64_t get_effect_debris_per_impact() const;
+	int64_t get_effect_dust_per_impact() const;
+	int64_t get_effect_particle_capacity_scale() const;
+	int64_t get_footprint_cell_budget() const;
+	double get_palette_ring_radius_m() const;
+
 	/// 全字段字典（GDScript 胶水与测试断言用）。
 	Dictionary to_dictionary() const;
 
@@ -95,6 +103,11 @@ private:
 	double fog_max_distance_m = 0.0;
 	int64_t decal_max_on_screen = 0;
 	double decal_near_max_radius_m = 0.0;
+	int64_t effect_debris_per_impact = 72;
+	int64_t effect_dust_per_impact = 48;
+	int64_t effect_particle_capacity_scale = 4;
+	int64_t footprint_cell_budget = 12288;
+	double palette_ring_radius_m = 1024.0;
 
 	bool _validate_and_store(const Dictionary &p_data);
 	void _err(const String &p_msg);

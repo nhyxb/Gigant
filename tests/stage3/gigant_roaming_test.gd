@@ -196,9 +196,10 @@ func _test_river_crossing() -> void:
 
 func _test_walk_clock() -> void:
 	# ADR-21：gba 的 L1 在顶点不停世界也不停相位，单步位移与地速只由身高决定。
-	# 逐档核对「地速、单步时长、顶点平台」三项，并用平台随体型单调变长确认体型律。
+	# 逐档核对位移与相位，并检查 1,600 m 起不再延长步态周期。
 	const DT := 0.005
 	var previous_hold := 0.0
+	var cadence := GigantGiantSimulation.get_profile(5)
 	for tier in range(GigantGiantSimulation.MAX_TIER + 1):
 		var giant := _giant(tier, Vector3.ZERO)
 		var profile := GigantGiantSimulation.get_profile(tier)
@@ -225,11 +226,18 @@ func _test_walk_clock() -> void:
 		_expect(absf(phase_total - elapsed / seconds) <= 0.02,
 			"%.0f m gait clock follows the gba step law (%.3f cycles, expected %.3f)" %
 			[profile.height_m, phase_total, elapsed / seconds])
-		_expect(absf(float(profile.step_seconds) - float(profile.stride_m) / expected_speed) < 0.000001
-			and profile.apex_hold_s > previous_hold,
-			"%.0f m step length, step clock and apex platform come from one size law" % profile.height_m)
+		_expect(is_equal_approx(float(profile.step_seconds), float(profile.stride_m) / expected_speed),
+			"%.0f m step clock agrees with stride and speed" % profile.height_m)
+		if profile.height_m <= cadence.height_m:
+			_expect(profile.apex_hold_s > previous_hold, "apex hold grows through 1,600 m")
+		else:
+			var scale := float(profile.height_m) / float(cadence.height_m)
+			_expect(is_equal_approx(profile.cycle_seconds, cadence.cycle_seconds) and
+					is_equal_approx(profile.apex_hold_s, cadence.apex_hold_s) and
+					is_equal_approx(expected_speed, float(cadence.active_walk_speed_mps) * scale),
+					"%.0f m keeps the 1,600 m cadence and scales speed with stride" % profile.height_m)
 		previous_hold = profile.apex_hold_s
-		if tier in [0, 3, 6]:
+		if tier in [0, 3, 5, 6, GigantGiantSimulation.MAX_TIER]:
 			print("[stage3-roaming] %.0f m stride=%.2f m step=%.3f s speed=%.2f m/s apex platform=%.3f s" %
 				[profile.height_m, float(profile.stride_m), float(profile.step_seconds), expected_speed,
 				float(profile.apex_hold_s)])

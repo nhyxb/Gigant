@@ -59,7 +59,7 @@ func _ready() -> void:
 	camera.rotation = Vector3(_pitch, _yaw, 0.0)
 	human.hide()
 	giant.hide()
-	world.update_view(human.global_position, camera.global_position)
+	world.update_view(human.global_position, camera)
 	_refresh_input_size()
 
 
@@ -191,9 +191,12 @@ func _physics_process(delta: float) -> void:
 		var player := world.origin.global_from_local(human.global_position)
 		event = simulation.step(delta, player["chunk_x"], player["chunk_z"], player["offset"])
 	else:
+		simulation.set_tier_transition_ready(world.stream.city_prefetch_ready())
 		event = simulation.step_controlled(delta, Vector2(relative.x, relative.z))
 	if not event.is_empty():
 		giant.commit_collision(event["collision_profile"], event["revision"])
+		if _role == Role.GIANT:
+			world.set_city_view(giant.collision_height_m)
 	var state := simulation.get_state()
 	giant.present(state, delta)
 	var impacts := world.authority.drain_impacts()
@@ -218,7 +221,9 @@ func _physics_process(delta: float) -> void:
 func _process(delta: float) -> void:
 	if not _world_ready:
 		return
-	world.update_view(giant.global_position if _role == Role.GIANT else human.global_position, camera.global_position)
+	var giant_observer := _role == Role.GIANT
+	world.update_view(giant.global_position if giant_observer else human.global_position, camera,
+			giant.collision_height_m if giant_observer else 0.0)
 	if _metrics_enabled:
 		_sample_metrics(delta)
 	if _role == Role.NONE:
@@ -247,7 +252,8 @@ func _apply_action(action: StringName) -> void:
 	elif _role == Role.GIANT:
 		match action:
 			&"down":
-				simulation.request_tier_step(-1)
+				if simulation.request_tier_step(-1):
+					world.prepare_tier_view(simulation.get_state()["target_height_m"])
 			&"up":
 				simulation.request_tier_step(1)
 			&"sit":
@@ -305,14 +311,12 @@ func _update_camera(state: Dictionary) -> void:
 		if third_person:
 			pullback = camera.global_basis.z * 4.15 + camera.global_basis.x * 0.55 + Vector3.UP * 0.65
 		camera.fov = 72.0
-		camera.near = 0.06
 	else:
 		var height_m := float(state["visual_scale"]) * 50.0
 		var eye_y := float(state["camera_height_m"])
 		eye = giant.global_position + Vector3.UP * lerpf(eye_y, eye_y * 0.55, giant.sitting_amount)
 		pullback = Basis(Vector3.UP, _yaw).z * height_m * 0.88
 		camera.fov = state["camera_fov_degrees"]
-		camera.near = 0.30
 	var desired := eye + pullback
 	if not pullback.is_zero_approx():
 		desired = world.city_renderer.clip_camera_local(eye, desired, 0.45)

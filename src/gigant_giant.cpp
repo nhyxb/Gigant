@@ -13,7 +13,10 @@ namespace {
 
 constexpr double S2_STEP_SECONDS = 0.25;
 constexpr double MAX_GRADE = 0.40;
-constexpr double MAX_LOCAL_RISE_HEIGHT_RATIO = 0.12;
+constexpr double LEG_HEIGHT_RATIO = 0.48;
+constexpr double MAX_STEP_LEG_RATIO = 0.25;
+constexpr double MAX_FORD_DEPTH_LEG_RATIO = 0.22;
+constexpr double LOCAL_ROUTE_SAMPLE_M = 2.0;
 constexpr double TURN_RATE = 1.25; // rad/s
 constexpr double HALF_TURN = 3.14159265358979323846;
 constexpr double SIT_SECONDS = 0.9;
@@ -107,7 +110,6 @@ const GigantGiantSimulation::SizeProfile GigantGiantSimulation::profiles[] = {
 };
 
 bool GigantGiantSimulation::valid_tier(int64_t p_tier) {
-	// 50 m * 2^6 is the upper supported workload in ADR-20.
 	return p_tier >= 0 && p_tier <= MAX_TIER;
 }
 
@@ -215,6 +217,7 @@ bool GigantGiantSimulation::request_tier_step(int64_t p_direction, double p_dura
 	target_tier = next;
 	transition_duration = p_duration;
 	transition_elapsed = 0.0;
+	transition_ready = true;
 	return true;
 }
 
@@ -382,20 +385,39 @@ bool GigantGiantSimulation::traversable(const Vector2 &p_delta) const {
 		return true;
 	}
 	const SizeProfile profile = profile_for(tier);
-	const double reach = std::max(profile.foot_length, profile.stride);
+	const double reach = profile.stride;
+	const double leg = profile.height * LEG_HEIGHT_RATIO;
+	const double local_rise = leg * MAX_STEP_LEG_RATIO;
+	const double ford_depth = leg * MAX_FORD_DEPTH_LEG_RATIO;
 	const int samples = int(std::ceil(length / reach));
 	const Vector2 direction = p_delta / length;
 	const double gx = world_x(giant);
 	const double gz = world_z(giant);
-	double previous = giant.y;
 	for (int i = 1; i <= samples; ++i) {
 		const double middle = (double(i) - 0.5) / samples;
-		if (!macro_grade_allows(gx + middle * p_delta.x, gz + middle * p_delta.y, direction, reach)) {
-			return false;
+		const double x = gx + middle * p_delta.x;
+		const double z = gz + middle * p_delta.y;
+		if (!macro_grade_allows(x, z, direction, reach)) {
+			// A continuous channel can flatten steeper underlying land.
+			const double dx = direction.x * reach;
+			const double dz = direction.y * reach;
+			if (!height->is_river_bed_or_bank(x, z) ||
+					!height->is_river_bed_or_bank(x - dx, z - dz) ||
+					!height->is_river_bed_or_bank(x + dx, z + dz) ||
+					std::abs(height->sample_world_base(x + dx, z + dz) -
+							height->sample_world_base(x - dx, z - dz)) > MAX_GRADE * (2.0 * reach)) {
+				return false;
+			}
 		}
-		const double end = double(i) / samples;
-		const double next = height->sample_world_base(gx + end * p_delta.x, gz + end * p_delta.y);
-		if (std::abs(next - previous) > profile.height * MAX_LOCAL_RISE_HEIGHT_RATIO) {
+	}
+	const int local_samples = int(std::ceil(length / LOCAL_ROUTE_SAMPLE_M));
+	double previous = height->sample_world_base(gx, gz);
+	for (int i = 1; i <= local_samples; ++i) {
+		const double fraction = double(i) / local_samples;
+		const double x = gx + fraction * p_delta.x;
+		const double z = gz + fraction * p_delta.y;
+		const double next = height->sample_world_base(x, z);
+		if (std::abs(next - previous) > local_rise || -height->sample_world_river(x, z) > ford_depth) {
 			return false;
 		}
 		previous = next;
@@ -747,8 +769,12 @@ Dictionary GigantGiantSimulation::advance_step(double p_delta, const Vector2 *p_
 
 	const double remaining = transition_duration - transition_elapsed;
 	advance(std::min(p_delta, remaining), true);
-	transition_elapsed += p_delta;
+	transition_elapsed = std::min(transition_duration, transition_elapsed + p_delta);
 	if (transition_elapsed + 1e-9 < transition_duration) {
+		return event;
+	}
+	if (!transition_ready) {
+		advance(std::max(p_delta - remaining, 0.0), true);
 		return event;
 	}
 	event["revision"] = ++collision_revision;
@@ -846,6 +872,7 @@ void GigantGiantSimulation::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("setup", "quality", "height", "city", "seed", "tier", "chunk_x", "chunk_z", "offset"),
 			&GigantGiantSimulation::setup);
 	ClassDB::bind_method(D_METHOD("request_tier_step", "direction", "duration"), &GigantGiantSimulation::request_tier_step, DEFVAL(0.75));
+	ClassDB::bind_method(D_METHOD("set_tier_transition_ready", "ready"), &GigantGiantSimulation::set_tier_transition_ready);
 	ClassDB::bind_method(D_METHOD("step", "delta", "player_chunk_x", "player_chunk_z", "player_offset"), &GigantGiantSimulation::step);
 	ClassDB::bind_method(D_METHOD("step_controlled", "delta", "world_move"), &GigantGiantSimulation::step_controlled);
 	ClassDB::bind_method(D_METHOD("request_sit_toggle"), &GigantGiantSimulation::request_sit_toggle);

@@ -20,6 +20,13 @@ uniform sampler2D u_surface_mask : filter_nearest, repeat_disable; // RGBA8 129x
 uniform vec2 u_inv_s;   // 1 / s_L（2 的幂，每级常量）
 uniform vec2 u_inv_129; // 1 / 129（每级常量）
 uniform vec2 u_wrap;    // 窗口起点 mod 129 ∈ [0,128]（每级常量；toroidal 寻址）
+uniform vec2 u_inner_shift = vec2(0.0);
+uniform float u_skirt_scale = 1.0;
+uniform bool u_has_finer = false;
+uniform bool u_has_coarser = false;
+uniform vec2 u_finer_wrap;
+uniform sampler2D u_finer_height : filter_nearest, repeat_disable;
+uniform sampler2D u_finer_surface : filter_nearest, repeat_disable;
 
 uniform vec3 u_layer0_albedo; // 荒野河谷草甸
 uniform vec3 u_layer1_albedo; // 丘陵台地坡面
@@ -40,9 +47,30 @@ void vertex() {
 	vec2 uv = (slot + 0.5) * u_inv_129;
 
 	float h = texture(u_height, uv).r;
-	VERTEX.y += h;
+	vec4 surface = texture(u_surface_mask, uv);
+	vec2 from_center = abs(k - 64.0);
+	float edge = max(from_center.x, from_center.y);
+	if (u_has_finer && edge == 32.0) {
+		// The inner ring and fine patch share the same world positions.
+		vec2 fine_k = 2.0 * (k - 32.0);
+		vec2 finer_uv = (mod(fine_k + u_finer_wrap, 129.0) + 0.5) * u_inv_129;
+		h = texture(u_finer_height, finer_uv).r;
+		surface = texture(u_finer_surface, finer_uv);
+	} else if (u_has_coarser && edge == 64.0) {
+		// The extra fine edge vertices lie on the matching coarse edge.
+		vec2 odd = mod(k, 2.0);
+		if (odd.x + odd.y > 0.0) {
+			vec2 uv_a = (mod(k - odd + u_wrap, 129.0) + 0.5) * u_inv_129;
+			vec2 uv_b = (mod(k + odd + u_wrap, 129.0) + 0.5) * u_inv_129;
+			h = 0.5 * (texture(u_height, uv_a).r + texture(u_height, uv_b).r);
+			surface = 0.5 * (texture(u_surface_mask, uv_a) + texture(u_surface_mask, uv_b));
+		}
+	}
+	VERTEX.y = VERTEX.y * u_skirt_scale + h;
+	float edge_weight = clamp((64.0 - edge) / 32.0, 0.0, 1.0);
+	VERTEX.xz += u_inner_shift * edge_weight;
 	v_height = h;
-	v_surface = texture(u_surface_mask, uv);
+	v_surface = surface;
 	v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 }
 

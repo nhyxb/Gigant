@@ -69,6 +69,9 @@ public:
 	/// 返回 { shifted, levels_shifted, scroll_usec, texels_recomputed, full_regens,
 	///        teleport_full_regens, shift_cells_x, shift_cells_z, center_chunk_x, center_chunk_z }。
 	Dictionary set_camera_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset);
+	// Advance at most one logical level per frame. Returns the radius covered by
+	// the active window after its coarsest texel and seam margin are reserved.
+	double update_horizon(double p_requested_radius_m, bool p_keep_ground_detail);
 
 	/// GigantFloatingOrigin.origin_shifted(offset) 联动：层级节点位置 += offset，origin 全局 −= offset；
 	/// 窗口/存储/u_wrap 按位不变（断言 regens 不增）。返回 { elapsed_usec, shifted_nodes,
@@ -85,6 +88,8 @@ public:
 	Dictionary reset_heights();
 
 	void set_world_core(const Ref<GigantWorldCore> &p_core);
+	void set_regional_city_surface(const Ref<GigantCityGenerator> &p_city, bool p_enabled);
+	void clear_streamed_surface_control();
 	int64_t apply_crater_changes(const Array &p_impacts);
 
 	// ---- 地表控制与 u_layer3_control 路网/城市/浅滩写入（ADR-16 §9 / ADR-17 §4）----
@@ -135,6 +140,8 @@ public:
 
 private:
 	int64_t level_count = 0;
+	int64_t base_level = 0;
+	int64_t horizon_level_changes = 0;
 	std::vector<Ref<ImageTexture>> textures; ///< R32F 129×129
 	std::vector<Ref<Image>> images; ///< 最近发布载体
 	std::vector<std::vector<float>> tile; ///< CPU 权威纹素数据（torus 存储，129×129/级）
@@ -164,6 +171,10 @@ private:
 	};
 	std::unordered_map<SurfaceChunkKey, SurfaceChunkData, SurfaceChunkKeyHash> surface_chunks;
 	bool surface_control_enabled = false;
+	Ref<GigantCityGenerator> regional_city;
+	std::unique_ptr<GigantCityGenerator::SurfaceQuery> regional_surface;
+	uint16_t regional_dirty = 0;
+	bool regional_enabled = false;
 	int64_t surface_flushes = 0;
 
 	Ref<GigantTerrainHeight> height;
@@ -188,8 +199,11 @@ private:
 	int64_t last_scroll_usec = 0;
 	int64_t last_scroll_texels = 0;
 
-	static int64_t _spacing(int64_t p_level) { return (int64_t)1 << p_level; }
-	static double _skirt_depth(int64_t p_level) { return 4.0 * (double)_spacing(p_level) + 8.0; }
+	int64_t _spacing(int64_t p_level) const { return int64_t(1) << (base_level + p_level); }
+	static double _skirt_depth_for_spacing(int64_t p_spacing);
+	double _skirt_depth(int64_t p_level) const { return _skirt_depth_for_spacing(_spacing(p_level)); }
+	double _coverage_radius() const;
+	void _shift_base_level(int64_t p_direction);
 	static int64_t _floor_div(int64_t p_a, int64_t p_b);
 	static int64_t _euclid_mod(int64_t p_a, int64_t p_b);
 
@@ -202,13 +216,14 @@ private:
 	void _publish_tile(int64_t p_level); ///< tile → Image → ImageTexture.update
 	Ref<GigantWorldCore> world_core;
 	int64_t crater_texels = 0;
-	float _sample_height(int64_t p_wx, int64_t p_wz) const;
+	float _sample_height(int64_t p_wx, int64_t p_wz, int64_t p_spacing) const;
 	void _publish_surface_tile(int64_t p_level); ///< surface_tile → Image → ImageTexture.update
 	void _eval_surface_cell(int64_t p_level, int64_t p_wx_cell, int64_t p_wz_cell, uint8_t *r_rgba) const;
 	void _full_regen_surface_level(int64_t p_level);
 	void _stamp_chunk_to_surface_tiles(int64_t p_chunk_x, int64_t p_chunk_z);
 	void _update_node_position(int64_t p_level);
 	void _update_wrap_uniform(int64_t p_level);
+	void _bind_level_textures(int64_t p_level);
 	Vector3 _window_center_local(int64_t p_level) const; ///< 窗口中心 Godot 局部坐标
 };
 

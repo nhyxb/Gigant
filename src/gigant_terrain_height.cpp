@@ -271,7 +271,7 @@ void GigantTerrainHeight::_eval_base_layers(double p_wx, double p_wz,
 	const double local_land = r_base + r_hills;
 	const double water_bed_local = -3.0;
 	const double bank_target_local = 1.5;
-	const double vw = th_smooth01((0.11 - a) / (0.11 - 0.044));
+	const double vw = th_smooth01((RIVER_BANK_HALF_BAND - a) / (RIVER_BANK_HALF_BAND - 0.044));
 	const double carved_local = local_land + (0.60 * vw) * (bank_target_local - local_land);
 	const double cw = th_smooth01((0.044 - a) / (0.044 - 0.030));
 	const double final_local = carved_local + cw * (water_bed_local - carved_local);
@@ -309,6 +309,11 @@ float GigantTerrainHeight::sample_world_before_river(double p_wx, double p_wz) c
 	double base, hills, river, ridge;
 	_eval_base_layers(p_wx, p_wz, base, hills, river, ridge, false);
 	return float(base + hills + ridge);
+}
+
+bool GigantTerrainHeight::is_river_bed_or_bank(double p_wx, double p_wz) const {
+	_ensure_noise();
+	return std::abs(_sample_layer(p_wx, p_wz, RIVER_WAVELENGTH)) < RIVER_BANK_HALF_BAND;
 }
 
 float GigantTerrainHeight::sample_world_river(double p_wx, double p_wz) const {

@@ -73,6 +73,9 @@ public:
 
 	void set_world_core(const Ref<GigantWorldCore> &p_core);
 	void update_footprint_proxy(CharacterBody3D *p_human);
+	// 0 = detailed buildings, 1 = proxies, 2 = terrain surface.
+	void set_city_detail(int64_t p_detail, int64_t p_prefetch_detail);
+	bool city_prefetch_ready() const;
 
 	/// 每帧传入参考点（主角/相机）全局位置（ADR-08 标准形）。
 	void set_center_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset);
@@ -164,6 +167,7 @@ private:
 		double compute_usec = 0.0;
 		bool ran_off_main = false;
 		bool from_cache = false;
+		bool cancelled = false;
 		Dictionary city;
 		bool has_city = false;
 		double city_usec = 0.0;
@@ -187,6 +191,9 @@ private:
 
 	// ---- 圈状态 ----
 	double ring_radius_m[4] = { 0.0, 0.0, 0.0, 0.0 };
+	int64_t city_detail = 0;
+	int64_t city_prefetch_detail = 0;
+	std::atomic<uint32_t> city_ring_mask{ (1 << RING_S0) | (1 << RING_S1) };
 	double giant_scale = 1.0;
 	double synced_roaming_radius_m = -1.0;
 	double synced_roaming_center_x = 0.0;

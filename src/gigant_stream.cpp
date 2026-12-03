@@ -70,36 +70,44 @@ void GigantStreamScheduler::_enqueue_chunk_job(const ChunkKey &p_key) {
 	pending_jobs.fetch_add(1);
 	{
 		std::unique_lock<std::mutex> lock(job_mutex);
-		job_queue.push_back([this, p_key, height, city, want_city]() {
-			const bool off_main = !Thread::is_main_thread();
-			double usec = 0.0;
-			const PackedFloat32Array data = _bake_payload(p_key, off_main, usec);
+		auto job = [this, p_key, height, city, want_city]() {
 			JobResult result;
 			result.key = p_key;
-			result.data = data;
-			result.compute_usec = usec;
-			result.ran_off_main = off_main;
-			result.from_cache = false;
-			if (want_city) {
-				// 城市区块负载（纯数据；const 无共享可变态，并发安全）。
-				const auto t0 = std::chrono::steady_clock::now();
-				result.city = city->generate_chunk(p_key.x, p_key.z);
-				result.has_city = true;
-				result.city_usec = (double)std::chrono::duration_cast<std::chrono::microseconds>(
-						std::chrono::steady_clock::now() - t0).count();
+			if (want_city && !(city_ring_mask.load() & (1 << p_key.ring))) {
+				result.cancelled = true;
+			} else {
+				result.ran_off_main = !Thread::is_main_thread();
+				result.data = _bake_payload(p_key, result.ran_off_main, result.compute_usec);
+				if (want_city) {
+					// 城市区块负载（纯数据；const 无共享可变态，并发安全）。
+					const auto t0 = std::chrono::steady_clock::now();
+					result.city = city->generate_chunk(p_key.x, p_key.z);
+					result.has_city = true;
+					result.city_usec = (double)std::chrono::duration_cast<std::chrono::microseconds>(
+							std::chrono::steady_clock::now() - t0).count();
+				}
 			}
 			{
 				std::unique_lock<std::mutex> rlock(result_mutex);
 				ready_results.push_back(std::move(result));
 			}
 			pending_jobs.fetch_sub(1);
-		});
+		};
+		if (p_key.ring == RING_PHYSICS || (want_city && city_prefetch_detail < city_detail && p_key.ring <= city_detail)) {
+			job_queue.push_front(std::move(job));
+		} else {
+			job_queue.push_back(std::move(job));
+		}
 	}
 	job_cv.notify_one();
 }
 
 void GigantStreamScheduler::_stop_pool() {
-	pool_stop.store(true);
+	{
+		std::unique_lock<std::mutex> lock(job_mutex);
+		pool_stop.store(true);
+		job_queue.clear();
+	}
 	job_cv.notify_all();
 	for (std::thread &t : workers) {
 		if (t.joinable()) {
@@ -185,7 +193,46 @@ void GigantStreamScheduler::sync_giant(const Ref<GigantGiantSimulation> &p_giant
 	}
 }
 
+void GigantStreamScheduler::set_city_detail(int64_t p_detail, int64_t p_prefetch_detail) {
+	ERR_FAIL_COND(p_detail < 0 || p_detail > 2);
+	p_prefetch_detail = p_prefetch_detail < 0 ? p_detail : std::clamp(p_prefetch_detail, int64_t(0), p_detail);
+	if (city_detail == p_detail && city_prefetch_detail == p_prefetch_detail) {
+		return;
+	}
+	city_detail = p_detail;
+	city_prefetch_detail = p_prefetch_detail;
+	uint32_t mask = 0;
+	for (int64_t ring : {RING_S0, RING_S1}) {
+		if (ring > city_prefetch_detail) {
+			mask |= 1 << ring;
+		}
+	}
+	city_ring_mask.store(mask);
+	if (center_set) {
+		_recompute_wanted_sets();
+	} else {
+		dirty = true;
+	}
+}
+
+bool GigantStreamScheduler::city_prefetch_ready() const {
+	for (int64_t ring = city_prefetch_detail + 1; ring <= city_detail; ++ring) {
+		if (wanted[ring].empty() || wanted[ring].size() != active[ring].size()) {
+			return false;
+		}
+	}
+	return true;
+}
+
 double GigantStreamScheduler::_effective_radius(int64_t p_ring) const {
+	if (p_ring == RING_S0 || p_ring == RING_S1) {
+		if (p_ring <= city_prefetch_detail) {
+			return 0.0;
+		}
+		if (p_ring <= city_detail) {
+			return std::min(ring_radius_m[p_ring], std::max(128.0, ring_radius_m[RING_PHYSICS]));
+		}
+	}
 	if (p_ring != RING_S2) {
 		return ring_radius_m[p_ring];
 	}
@@ -540,6 +587,15 @@ void GigantStreamScheduler::_process_commit_batch() {
 	std::deque<JobResult> deferred;
 	for (JobResult &result : drained) {
 		const size_t ring = (size_t)result.key.ring;
+		if (result.cancelled) {
+			inflight.erase(result.key);
+			++discarded_results;
+			if (wanted[ring].count(result.key) && !active[ring].count(result.key)) {
+				inflight.insert(result.key);
+				_enqueue_chunk_job(result.key);
+			}
+			continue;
+		}
 		if (result.key.ring == RING_PHYSICS && physics_mounts >= max_commits_per_frame) {
 			deferred.push_back(std::move(result));
 			continue;
@@ -778,6 +834,9 @@ void GigantStreamScheduler::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_center_global", "chunk_x", "chunk_z", "offset"),
 			&GigantStreamScheduler::set_center_global);
 	ClassDB::bind_method(D_METHOD("set_giant_scale", "scale"), &GigantStreamScheduler::set_giant_scale);
+	ClassDB::bind_method(D_METHOD("set_city_detail", "detail", "prefetch_detail"),
+			&GigantStreamScheduler::set_city_detail, DEFVAL(-1));
+	ClassDB::bind_method(D_METHOD("city_prefetch_ready"), &GigantStreamScheduler::city_prefetch_ready);
 	ClassDB::bind_method(D_METHOD("sync_giant", "giant"), &GigantStreamScheduler::sync_giant);
 	ClassDB::bind_method(D_METHOD("set_max_commits_per_frame", "max"), &GigantStreamScheduler::set_max_commits_per_frame);
 	ClassDB::bind_method(D_METHOD("set_max_city_commits_per_frame", "max"),

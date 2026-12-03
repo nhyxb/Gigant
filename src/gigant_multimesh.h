@@ -35,6 +35,7 @@ public:
 	bool add_instance(int64_t p_logical_id, const Transform3D &p_transform);
 	/// 尾部追加带逐实例颜色的实例（attach_with_colors(..., true) 时写入 instance_color）。
 	bool add_instance_colored(int64_t p_logical_id, const Transform3D &p_transform, const Color &p_color);
+	bool update_instance_transform(int64_t p_logical_id, const Transform3D &p_transform);
 
 	/// 尾部交换移除单实例。逻辑 ID 不存在返回 false。
 	bool remove_instance(int64_t p_logical_id);

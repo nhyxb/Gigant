@@ -153,6 +153,7 @@ private:
 		double world_x = 0.0;
 		double world_z = 0.0;
 		double placed_y = 0.0;
+		Vector3 ruin_size;
 		int32_t orient_deg = 0;
 		Vector3 scale_vec = Vector3(1.0f, 1.0f, 1.0f);
 		Vector3 far_scale_vec = Vector3(10.0f, 10.0f, 10.0f);
@@ -213,6 +214,7 @@ private:
 	int64_t s0_far_pool_id = -1;
 	int64_t s1_proxy_pool_id = -1;
 	int64_t bridge_pool_id = -1;
+	int64_t ruin_pool_id = -1;
 
 	// 活跃实例跟踪
 	std::unordered_map<int64_t, BuildingRecord> building_map;
@@ -244,6 +246,9 @@ private:
 	void _add_bridge_refs(int64_t p_chunk_x, int64_t p_chunk_z, const Dictionary &p_city, bool p_is_s0);
 	void _release_bridge_refs(int64_t p_chunk_x, int64_t p_chunk_z, bool p_is_s0);
 	bool _remove_building(int64_t p_building_id);
+	void _place_ruin(int64_t p_id, double p_wx, double p_wz, const Vector3 &p_size);
+	void _refresh_ruin_heights(const std::vector<int64_t> &p_ids);
+	void _collapse_active_building(int64_t p_id);
 	void _refresh_s1_proxy_damage(const ChunkKey &p_block_key);
 	void _refresh_s1_proxy_visibility(const ChunkKey &p_block_key);
 

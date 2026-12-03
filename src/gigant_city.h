@@ -123,6 +123,7 @@ public:
 	};
 	// Lifetime is one L1 query. Buildings are generated from their 64 m owner bucket.
 	class BuildingQuery;
+	class SurfaceQuery;
 
 	/// 扫描区块周边 L1 格（chebyshev 环 0..max_ring_cells），返回最近城市锚点：
 	/// { exists, l1_x, l1_z, anchor_wx, anchor_wz, radius_m, chunk_x, chunk_z }。
@@ -223,6 +224,22 @@ public:
 private:
 	const GigantCityGenerator &city;
 	std::unordered_map<gigant::ChunkCoord, std::vector<CityAnchor>, gigant::ChunkHash> anchors_by_region;
+};
+
+// Render-thread cache of regional descriptors. No buildings or 64 m blocks are
+// generated for this query.
+class GigantCityGenerator::SurfaceQuery {
+public:
+	explicit SurfaceQuery(const GigantCityGenerator &p_city) : city(p_city) {}
+	std::pair<double, double> sample(int64_t p_wx, int64_t p_wz, int64_t p_spacing);
+
+private:
+	struct Region {
+		std::vector<CityAnchor> cities;
+		std::vector<Corridor> corridors;
+	};
+	const GigantCityGenerator &city;
+	std::unordered_map<gigant::ChunkCoord, Region, gigant::ChunkHash> regions;
 };
 
 } // namespace godot

@@ -158,7 +158,9 @@ bool GigantCityRenderer::setup_shared_pools(const Ref<Mesh> &p_s0_far_mesh, cons
 			p_s1_proxy_mesh, p_s1_proxy_mat, p_s1_proxy_cap, true, false);
 	bridge_pool_id = _create_pool_entry("RiverBridgeProxies", -3, -1,
 			p_bridge_mesh, p_bridge_mat, p_bridge_cap, false, false);
-	return s0_far_pool_id >= 0 && s1_proxy_pool_id >= 0 && bridge_pool_id >= 0;
+	ruin_pool_id = _create_pool_entry("CollapsedBuildingProxies", -4, -1,
+			p_s1_proxy_mesh, p_s1_proxy_mat, p_s0_far_cap, true, false);
+	return s0_far_pool_id >= 0 && s1_proxy_pool_id >= 0 && bridge_pool_id >= 0 && ruin_pool_id >= 0;
 }
 
 int32_t GigantCityRenderer::_select_archetype(int64_t p_category, int64_t p_floors,
@@ -416,6 +418,14 @@ Array GigantCityRenderer::apply_destruction(const Array &p_impacts) {
 			continue;
 		}
 		last_impact_id = id;
+		const Array terrain_chunks = event["terrain_chunks"];
+		for (int64_t j = 0; j < terrain_chunks.size(); ++j) {
+			const Dictionary bounds = terrain_chunks[j];
+			const auto owned = s0_chunk_buildings.find({int64_t(bounds["chunk_x"]), int64_t(bounds["chunk_z"])});
+			if (owned != s0_chunk_buildings.end()) {
+				_refresh_ruin_heights(owned->second);
+			}
+		}
 		const Array ruins = event["ruins"];
 		for (int64_t j = 0; j < ruins.size(); ++j) {
 			const Dictionary slot = ruins[j];
@@ -425,9 +435,46 @@ Array GigantCityRenderer::apply_destruction(const Array &p_impacts) {
 			if (!world_core->is_destroyed(cx, cz, id)) {
 				continue;
 			}
-			_remove_building(id);
+			_collapse_active_building(id);
 			changed_blocks.insert({block_coord(cx), block_coord(cz)});
 			slots.append(slot);
+		}
+		const double macro = event.get("macro_radius_m", 0.0);
+		if (macro <= 0.0) {
+			continue;
+		}
+		const Vector3 offset = event["offset"];
+		const double wx = double(event["chunk_x"]) * CHUNK_M + offset.x;
+		const double wz = double(event["chunk_z"]) * CHUNK_M + offset.z;
+		const auto touches = [&](const ChunkKey &key, double side) {
+			const double x = double(key.x) * side;
+			const double z = double(key.z) * side;
+			return wx - macro <= x + side && wx + macro >= x && wz - macro <= z + side && wz + macro >= z;
+		};
+		for (const auto &[key, buildings] : s0_chunk_buildings) {
+			if (!buildings.empty() && touches(key, CHUNK_M)) {
+				_refresh_ruin_heights(buildings);
+				for (uint64_t building_id : world_core->destroyed_ids({key.x, key.z})) {
+					const int64_t id = int64_t(building_id);
+					const auto active = building_map.find(id);
+					if (active == building_map.end()) {
+						continue;
+					}
+					const auto &b = active->second;
+					Dictionary slot;
+					slot["building_id"] = id;
+					slot["chunk_x"] = key.x;
+					slot["chunk_z"] = key.z;
+					slot["offset"] = Vector3(b.world_x - key.x * CHUNK_M, b.placed_y, b.world_z - key.z * CHUNK_M);
+					slots.append(slot);
+					_collapse_active_building(id);
+				}
+			}
+		}
+		for (const auto &[key, proxy] : s1_proxies_by_block) {
+			if (touches(key, GigantCityGenerator::BLOCK_M)) {
+				changed_blocks.insert(key);
+			}
 		}
 	}
 	for (const auto &key : changed_blocks) {
@@ -435,6 +482,54 @@ Array GigantCityRenderer::apply_destruction(const Array &p_impacts) {
 		_refresh_s1_proxy_visibility(key);
 	}
 	return slots;
+}
+
+void GigantCityRenderer::_place_ruin(int64_t p_id, double p_wx, double p_wz, const Vector3 &p_size) {
+	if (ruin_pool_id < 0 || height.is_null() || world_core.is_null()) {
+		return;
+	}
+	auto &pool = pools[ruin_pool_id].pool;
+	if (pool->get_active_count() >= pool->get_capacity()) {
+		++capacity_overflows;
+		return;
+	}
+	const double local_x = p_wx - double(origin_chunk_x) * CHUNK_M - origin_off_x;
+	const double local_z = p_wz - double(origin_chunk_z) * CHUNK_M - origin_off_z;
+	const double ground_y = height->sample_world_base(p_wx, p_wz) + world_core->height_delta(p_wx, p_wz);
+	const Transform3D pose(_basis_from_orient_and_scale(0, p_size), Vector3(local_x, ground_y, local_z));
+	if (pool->add_instance_colored(p_id, pose, Color(0.45, 0.38, 0.32))) {
+		_sync_pool_visibility(ruin_pool_id);
+	}
+}
+
+void GigantCityRenderer::_collapse_active_building(int64_t p_id) {
+	const auto active = building_map.find(p_id);
+	if (active != building_map.end()) {
+		const auto &b = active->second;
+		_place_ruin(p_id, b.world_x, b.world_z, b.ruin_size);
+		_remove_building(p_id);
+	}
+}
+
+void GigantCityRenderer::_refresh_ruin_heights(const std::vector<int64_t> &p_ids) {
+	if (ruin_pool_id < 0 || height.is_null()) {
+		return;
+	}
+	auto &pool = pools[ruin_pool_id].pool;
+	for (int64_t id : p_ids) {
+		const int64_t index = pool->get_instance_index(id);
+		if (index < 0) {
+			continue;
+		}
+		auto pose = pool->get_transform_by_index(index);
+		const double wx = double(origin_chunk_x) * CHUNK_M + origin_off_x + pose.origin.x;
+		const double wz = double(origin_chunk_z) * CHUNK_M + origin_off_z + pose.origin.z;
+		const float ground = height->sample_world_base(wx, wz) + world_core->height_delta(wx, wz);
+		if (ground != pose.origin.y) {
+			pose.origin.y = ground;
+			pool->update_instance_transform(id, pose);
+		}
+	}
 }
 
 void GigantCityRenderer::_refresh_s1_proxy_damage(const ChunkKey &p_block_key) {
@@ -609,6 +704,7 @@ void GigantCityRenderer::on_s0_chunk_loaded(int64_t p_chunk_x, int64_t p_chunk_z
 	}
 
 	const Array buildings = p_city["buildings"];
+	const auto collapsed = world_core.is_valid() ? world_core->destroyed_ids({p_chunk_x, p_chunk_z}) : std::vector<uint64_t>();
 	std::vector<int64_t> owned_ids;
 	owned_ids.reserve((size_t)buildings.size());
 	std::vector<int64_t> block_keys_seen;
@@ -616,8 +712,7 @@ void GigantCityRenderer::on_s0_chunk_loaded(int64_t p_chunk_x, int64_t p_chunk_z
 	for (int64_t i = 0; i < buildings.size(); i++) {
 		const Dictionary b = buildings[i];
 		const int64_t bid = (int64_t)b["id"];
-		if (building_map.find(bid) != building_map.end() ||
-				(world_core.is_valid() && world_core->is_destroyed(p_chunk_x, p_chunk_z, bid))) {
+		if (building_map.find(bid) != building_map.end()) {
 			continue;
 		}
 		const int64_t category = (int64_t)b["category"];
@@ -630,6 +725,12 @@ void GigantCityRenderer::on_s0_chunk_loaded(int64_t p_chunk_x, int64_t p_chunk_z
 		const double sd = (double)b["size_d"];
 		const double height_m = (double)b["height_m"];
 		const int32_t orient_deg = (int32_t)(int64_t)b["orient_deg"];
+		const Vector3 ruin_size(sw * 0.82, std::clamp(height_m * 0.16, 1.1, 5.0), sd * 0.82);
+		if (std::binary_search(collapsed.begin(), collapsed.end(), uint64_t(bid))) {
+			_place_ruin(bid, wx, wz, ruin_size);
+			owned_ids.push_back(bid);
+			continue;
+		}
 
 		const int32_t arch_idx = _select_archetype(category, floors, (uint64_t)bid);
 		if (arch_idx < 0) {
@@ -691,6 +792,7 @@ void GigantCityRenderer::on_s0_chunk_loaded(int64_t p_chunk_x, int64_t p_chunk_z
 		rec.world_x = wx;
 		rec.world_z = wz;
 		rec.placed_y = placed_y;
+		rec.ruin_size = ruin_size;
 		rec.orient_deg = orient_deg;
 		rec.scale_vec = Vector3((float)scale_xz, (float)scale_y, (float)scale_xz);
 		rec.far_scale_vec = Vector3(
@@ -749,6 +851,10 @@ void GigantCityRenderer::on_s0_chunk_unloaded(int64_t p_chunk_x, int64_t p_chunk
 	auto it = s0_chunk_buildings.find(ckey);
 	if (it != s0_chunk_buildings.end()) {
 		for (int64_t bid : it->second) {
+			if (ruin_pool_id >= 0 && pools[ruin_pool_id].pool->get_instance_index(bid) >= 0) {
+				pools[ruin_pool_id].pool->remove_instance(bid);
+				_sync_pool_visibility(ruin_pool_id);
+			}
 			auto bit = building_map.find(bid);
 			if (bit != building_map.end()) {
 				const int64_t pid = bit->second.pool_id;
@@ -1093,6 +1199,7 @@ Dictionary GigantCityRenderer::get_stats() const {
 	out["s0_chunks"] = (int64_t)s0_chunk_buildings.size();
 	out["s1_chunks"] = (int64_t)s1_chunk_blocks.size();
 	out["s0_buildings"] = (int64_t)building_map.size();
+	out["s0_ruins"] = ruin_pool_id >= 0 ? pools[ruin_pool_id].pool->get_active_count() : 0;
 	out["s0_lod0"] = lod_counts[0];
 	out["s0_lod1"] = lod_counts[1];
 	out["s0_lod2"] = lod_counts[2];

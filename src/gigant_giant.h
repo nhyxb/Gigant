@@ -19,7 +19,7 @@ public:
 	static constexpr int64_t TIER_50_M = 0;
 	static constexpr int64_t TIER_100_M = 1;
 	static constexpr int64_t TIER_200_M = 2;
-	static constexpr int64_t MAX_TIER = 6;
+	static constexpr int64_t MAX_TIER = 10; // ADR-20: 50 m * 2^10 = 51,200 m.
 	enum Simulation { S0, S1, S2 };
 	enum Action { WALKING, SITTING, RISING };
 	enum StopPhase { STOP_NONE = 0, STOP_SWING = 1, STOP_SETTLE = 2 };
@@ -39,6 +39,7 @@ public:
 			const Ref<GigantCityGenerator> &p_city, int64_t p_seed, int64_t p_tier,
 			int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset);
 	bool request_tier_step(int64_t p_direction, double p_duration);
+	void set_tier_transition_ready(bool p_ready) { transition_ready = p_ready; }
 	/// One-shot collision replacement, returned only on the commit frame.
 	Dictionary step(double p_delta, int64_t p_player_chunk_x, int64_t p_player_chunk_z, const Vector3 &p_player_offset);
 	Dictionary step_controlled(double p_delta, const Vector2 &p_world_move);
@@ -90,6 +91,7 @@ private:
 	bool has_player_center = false;
 	int tier = TIER_50_M;
 	int target_tier = TIER_50_M;
+	bool transition_ready = true;
 	double transition_duration = 0.0;
 	double transition_elapsed = 0.0;
 	int64_t collision_revision = 0;

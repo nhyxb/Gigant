@@ -98,13 +98,13 @@ R32F VTF 顶点位移，验证 H2；排期与实施见 [ADR-14](docs/adr/ADR-14-
 
 **阶段 4 第一步**以 50–3,200 m 档位、内存脏块恢复、四层破坏结算和 ISS-11 声速调度为基线。[ADR-20 实施附录](docs/adr/ADR-20-stage4-world-destruction.md)
 
-**阶段 4 后续**先验证巨人按比例通行、涉水与 Forward+ / Mobile 无雾动态地平线，再按档接入
-城市 LOD、宏观破坏印章与降档恢复，逐步开放 6,400–51,200 m。1.8 m 人类近域始终保留精细模拟和三维建筑。人口层级与 102,400 m+ 为扩展预留。[ADR-20 主决策](docs/adr/ADR-20-multiscale-world-representation.md)
+**ADR-20 跨尺度实现**开放 6,400–51,200 m，接入巨人涉水、双端无雾地平线、城市 LOD、宏观破坏印章与降档恢复。1.8 m 人类近域继续使用精细模拟和三维建筑。人口层级与 102,400 m+ 为扩展预留。[ADR-20 主决策](docs/adr/ADR-20-multiscale-world-representation.md)
 
-阶段 4 第一步实现合入时使用以下验收入口。
+阶段 4 的破坏与跨尺度验收入口如下。
 
 ```bash
 godot --headless --path . --fixed-fps 60 --script res://tests/stage4/gigant_world_destruction_test.gd
+godot --headless --path . --fixed-fps 60 --script res://tests/stage4/gigant_multiscale_test.gd -- --whitebox
 ```
 
 | 组件 | 版本基线 |

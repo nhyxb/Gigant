@@ -58,6 +58,7 @@ public:
 	static constexpr double RIVER_WAVELENGTH = 512.0; ///< m
 	static constexpr double RIVER_DEPTH = 4.0; ///< m（浅滩下切上限）
 	static constexpr double RIVER_HALF_BAND = 0.06; ///< 谷线带（|n| ≤ 此值为谷）
+	static constexpr double RIVER_BANK_HALF_BAND = 0.11;
 	static constexpr double RIDGE_WAVELENGTH = 2048.0; ///< m
 	static constexpr double RIDGE_AMP = 250.0; ///< m（"外围 0–250 m 远景山脊"上限）
 	static constexpr double RIDGE_GATE_START_M = 1500.0; ///< 幅值渐升起点（离原点）
@@ -77,6 +78,7 @@ public:
 	float sample_world_before_river(double p_wx, double p_wz) const;
 	/// 快速采样 river 层下切深度（<= 0，m；与 sample_layers_global["river"] 精确同源）。
 	float sample_world_river(double p_wx, double p_wz) const;
+	bool is_river_bed_or_bank(double p_wx, double p_wz) const;
 
 	/// 分层诊断采样（测试断言各层贡献用；含 base/hills/river/ridge/crater/total）。
 	Dictionary sample_layers_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset) const;

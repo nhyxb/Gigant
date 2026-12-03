@@ -121,6 +121,17 @@ bool GigantMultiMeshPool::remove_instance(int64_t p_logical_id) {
 	return true;
 }
 
+bool GigantMultiMeshPool::update_instance_transform(int64_t p_logical_id, const Transform3D &p_transform) {
+	const int64_t index = get_instance_index(p_logical_id);
+	if (index < 0 || multimesh.is_null()) {
+		return false;
+	}
+	transform_at_index[index] = p_transform;
+	multimesh->set_instance_transform(index, p_transform);
+	++transform_updates;
+	return true;
+}
+
 Dictionary GigantMultiMeshPool::remove_batch(const PackedInt64Array &p_logical_ids) {
 	Dictionary out;
 	ERR_FAIL_COND_V_MSG(multimesh.is_null(), out, "GigantMultiMeshPool: not attached.");

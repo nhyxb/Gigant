@@ -34,11 +34,14 @@ public:
 		std::vector<CraterStamp> changed_terrain;
 		std::vector<BuildingHit> destroyed;
 		std::vector<uint64_t> blocked;
+		bool macro = false;
+		double macro_radius = 0.0;
 	};
 	MemoryDeltaStore store;
 	void set_metadata(const MemoryDeltaStore::Metadata &metadata) { store.metadata = metadata; }
 	void set_snapshot_sink(MemoryDeltaStore::SnapshotSink *sink) { store.sink = sink; }
 	Impact settle(const ContactEvent &event, const godot::GigantCityGenerator &city);
+	bool building_destroyed(ChunkCoord key, const godot::GigantCityGenerator::Building &building) const;
 	static bool human_hit(const ContactEvent &event, WorldPoint feet, double radius);
 };
 
@@ -59,6 +62,7 @@ public:
 			const Vector3 &p_feet, double p_radius) const;
 	bool last_contact_blocked() const { return blocked_last; }
 	bool is_destroyed(int64_t p_cx, int64_t p_cz, int64_t p_id) const;
+	std::vector<uint64_t> destroyed_ids(gigant::ChunkCoord p_key) const;
 	Dictionary get_chunk_delta(int64_t p_cx, int64_t p_cz) const;
 	double height_delta(double p_x, double p_z) const { return core.store.sample(p_x, p_z); }
 	const gigant::MemoryDeltaStore &deltas() const { return core.store; }

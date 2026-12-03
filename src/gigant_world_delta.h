@@ -22,6 +22,23 @@ struct ChunkHash {
 	}
 };
 
+// Version 1, stored once per accepted contact. Horizontal offsets are centimeters
+// within a 64 m chunk and bearing is in 1/65536 turns.
+struct MacroStamp {
+	static constexpr uint32_t RULE_VERSION = 1;
+	uint64_t id;
+	ChunkCoord chunk;
+	uint16_t offset_x_cm, offset_z_cm, bearing;
+	uint8_t kind;
+	double height, width, length, shock;
+	double cos_yaw, sin_yaw;
+
+	double x() const { return double(chunk.x) * 64.0 + offset_x_cm * 0.01; }
+	double z() const { return double(chunk.z) * 64.0 + offset_z_cm * 0.01; }
+	double index_radius() const;
+	int16_t height_cm(double wx, double wz) const;
+};
+
 class WorldCore;
 
 class MemoryDeltaStore {
@@ -34,7 +51,7 @@ public:
 		int64_t terrain_version = 0;
 		int64_t city_version = 0;
 		int64_t building_id_version = 0;
-		uint32_t format_version = 1;
+		uint32_t format_version = 2;
 	};
 
 	struct ChunkDelta {
@@ -56,13 +73,21 @@ public:
 	public:
 		virtual ~SnapshotSink() = default;
 		virtual void commit(const Metadata &world, const std::vector<SnapshotView> &snapshots) = 0;
+		virtual void commit_macro(const Metadata &world, const MacroStamp &stamp) = 0;
 	};
 
 	const ChunkDelta *find(ChunkCoord key) const;
 	bool is_destroyed(ChunkCoord key, uint64_t id) const;
 	int16_t height_cm(int64_t wx, int64_t wz) const;
 	double sample(double wx, double wz) const;
+	float macro_coverage(double wx, double wz, double spacing) const;
 	size_t size() const { return chunks.size(); }
+	size_t macro_count() const { return stamps.size(); }
+	size_t macro_index_entries() const { return index_entries; }
+	std::vector<const MacroStamp *> macro_candidates(ChunkCoord key) const;
+	static int16_t height_profile_cm(double dx, double dz, double a, double b,
+			double c, double s, double depth);
+	static int16_t combine_height(int16_t a, int16_t b);
 
 private:
 	friend class WorldCore;
@@ -70,6 +95,12 @@ private:
 	Metadata metadata;
 	SnapshotSink *sink = nullptr;
 	void commit(const std::vector<ChunkChange> &changes);
+	bool commit_macro(const MacroStamp &stamp);
+
+	using StampBucket = std::unordered_map<ChunkCoord, std::vector<uint64_t>, ChunkHash>;
+	std::unordered_map<uint64_t, MacroStamp> stamps;
+	std::vector<StampBucket> stamp_index;
+	size_t index_entries = 0;
 };
 
 } // namespace gigant

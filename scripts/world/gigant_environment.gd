@@ -1,8 +1,7 @@
 extends RefCounted
 ## 阶段 2 第三步：双端轻量 WorldEnvironment 与日光阴影预设加载器（ADR-17 §4）。
 ##
-## 遵守 AGENTS.md §2：Mobile 为最低兼容基线（禁用体积雾、短距 2 级联阴影），
-## Forward+ 为 Linux 默认（开启轻量体积雾与 4 级联阴影）。
+## ADR-20 双端去雾。Mobile 使用短距 2 级联阴影，Linux 的 Forward+ 使用 4 级联阴影。
 
 const MOBILE_ENV_PATH := "res://data/environments/gigant_env_mobile.tres"
 const FORWARD_PLUS_ENV_PATH := "res://data/environments/gigant_env_forward_plus.tres"
@@ -64,6 +63,7 @@ static func apply_preset(
 	return {
 		"preset": "mobile" if use_mobile else "forward_plus",
 		"env_path": env_path,
+		"fog_enabled": env.fog_enabled,
 		"volumetric_fog_enabled": env.volumetric_fog_enabled,
 		"shadow_enabled": shadow_enabled,
 		"shadow_max_distance_m": shadow_dist,

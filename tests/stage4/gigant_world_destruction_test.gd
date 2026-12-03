@@ -92,11 +92,14 @@ func _check_extended_tiers() -> void:
 	_expect(_submit(core, SEAT, 3, 3, wx + 23.0, wz + 20.0, 0.70), "400 m rotated seat")
 	var seat: Dictionary = core.drain_impacts()[0]
 	_expect(seat.terrain_chunks.size() > 4 and seat.shock_radius_m == 200.0, "seat changes more than four tiles and uses separate shock scope")
+	var fine_chunks: int = core.get_stats().dirty_chunks
 	_expect(_submit(core, RIGHT, 4, 4, wx + 1056.0, wz + 1056.0, 0.78), "800 m rotated foot")
 	var large_step: Dictionary = core.drain_impacts()[0]
-	_expect(large_step.terrain_chunks.size() > 4, "800 m foot exceeds four tiles")
+	_expect(large_step.terrain_chunks.is_empty() and large_step.macro_radius_m > 0.0 and
+			core.get_stats().macro_stamps == 1 and core.get_stats().dirty_chunks == fine_chunks,
+			"800 m footprint uses one macro stamp without allocating fine chunks")
 	print("[stage4] changed tiles 400m foot=", step.terrain_chunks.size(), " 400m seat=", seat.terrain_chunks.size(),
-			" 800m foot=", large_step.terrain_chunks.size(), " sparse=", core.get_stats().dirty_chunks)
+			" macro stamps=", core.get_stats().macro_stamps, " sparse=", core.get_stats().dirty_chunks)
 
 
 func _check_sound() -> void:

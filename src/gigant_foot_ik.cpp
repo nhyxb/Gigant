@@ -97,6 +97,16 @@ void GigantFootIK::set_world_transform_override(bool p_enabled, const Transform3
 	world_transform_override = p_transform;
 }
 
+void GigantFootIK::shift_local_frame(const Vector3 &p_offset) {
+	if (!p_offset.is_finite()) {
+		return;
+	}
+	for (FootInput &input : inputs) {
+		input.goal += p_offset;
+	}
+	world_transform_override.origin += p_offset;
+}
+
 void GigantFootIK::set_proxy_mask(uint32_t p_mask) {
 	proxy_mask = p_mask;
 	if (proxy_mask != 0) {
@@ -350,6 +360,7 @@ void GigantFootIK::_bind_methods() {
 			&GigantFootIK::set_foot_goal, DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("set_world_transform_override", "enabled", "transform"),
 			&GigantFootIK::set_world_transform_override);
+	ClassDB::bind_method(D_METHOD("shift_local_frame", "offset"), &GigantFootIK::shift_local_frame);
 	ClassDB::bind_method(D_METHOD("set_proxy_mask", "collision_mask"), &GigantFootIK::set_proxy_mask);
 	ClassDB::bind_method(D_METHOD("set_timing_enabled", "enabled"), &GigantFootIK::set_timing_enabled);
 	ClassDB::bind_method(D_METHOD("get_last_solve"), &GigantFootIK::get_last_solve);

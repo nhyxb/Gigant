@@ -196,8 +196,120 @@ func _run() -> void:
 	if has_vrm:
 		swing_paths.append(vrm)
 	await _test_live_walk(swing_paths)
+	await _test_origin_shift_pose()
 	print("[stage3-sandbox] failures=", failures, " real_vrm=", has_vrm)
 	quit(0 if failures == 0 else 1)
+
+
+func _knee_degrees(foot: Dictionary) -> float:
+	var upper: Vector3 = (foot["hip"] as Transform3D).origin - (foot["knee"] as Transform3D).origin
+	var lower: Vector3 = (foot["ankle"] as Transform3D).origin - (foot["knee"] as Transform3D).origin
+	return rad_to_deg(upper.normalized().angle_to(lower.normalized()))
+
+
+func _test_origin_shift_pose() -> void:
+	# ADR-10：advance() 把 IK 解算推迟到本帧稍后。present() 写入局部坐标的 foot_goal 之后，
+	# 同一帧的浮动原点平移必须带着这些目标和模型到世界的变换一起走，
+	# 否则推迟的解算会伸直双腿去够上一坐标系里的旧目标。
+	const SEED := 20261204
+	const DT := 1.0 / 60.0
+	var height := GigantTerrainHeight.new()
+	height.world_seed = SEED
+	var city := GigantCityGenerator.new()
+	var profile := GigantQualityProfile.new()
+	_expect(city.setup(SEED, height) and profile.load_from_file("res://data/profiles/gigant_profile_linux.json"),
+		"origin shift fixture setup")
+	for space in [[3, false], [6, true]]:
+		var tier: int = space[0]
+		var size := GigantGiantSimulation.get_profile(tier)
+		var label := "%.0f m %s" % [size.height_m, "normalized space" if space[1] else "model space"]
+		var origin := GigantFloatingOrigin.new()
+		root.add_child(origin)
+		var actor := Actor.new()
+		root.add_child(actor)
+		actor.setup(height, origin, [], GigantWorldCore.new())
+		origin.register_node(actor)
+		var viewport: SubViewport = null
+		if space[1]:
+			viewport = SubViewport.new()
+			root.add_child(viewport)
+			actor.set_render_spaces(viewport, null)
+		actor.commit_collision(size, tier + 1)
+		# Standing 520 m from the origin puts the next reference update past the 512 m threshold.
+		var sim := GigantGiantSimulation.new()
+		_expect(sim.setup(profile, height, city, SEED, tier, 0, 0, Vector3(0.0, 0.0, 520.0)), "initialize %s shift pose" % label)
+		sim.step_controlled(DT, Vector2.ZERO)
+		actor.present(sim.get_state(), DT)
+		await process_frame
+		var before: Dictionary = actor.ik.get_last_solve()
+		# Same frame and order as main.gd: present() queues the solve, then the origin shifts.
+		sim.step_controlled(DT, Vector2.ZERO)
+		actor.present(sim.get_state(), DT)
+		var shifted := origin.update_reference_position(actor.global_position)
+		await process_frame
+		var after: Dictionary = actor.ik.get_last_solve()
+		var offset: Vector3 = origin.get_last_shift_report().offset
+		_expect(shifted and after.solves == int(before.solves) + 1, "%s shifts after the deferred solve is queued" % label)
+		var worst_drift := 0.0
+		var worst_knee := 0.0
+		for foot in 2:
+			var a: Dictionary = before.feet[foot]
+			var b: Dictionary = after.feet[foot]
+			var drift: float = (b["ankle"] as Transform3D).origin.distance_to((a["ankle"] as Transform3D).origin + offset)
+			worst_drift = maxf(worst_drift, drift)
+			worst_knee = maxf(worst_knee, absf(_knee_degrees(b) - _knee_degrees(a)))
+			_expect(b["solved"] and b["reachable"] == a["reachable"] and b["grounded"] == a["grounded"] and
+					drift < size.height_m * 0.005 and absf(_knee_degrees(b) - _knee_degrees(a)) < 1.0,
+					"%s foot %d keeps its pose across the shift (ankle drift %.3f m, knee %.2f vs %.2f deg)" %
+					[label, foot, drift, _knee_degrees(b), _knee_degrees(a)])
+		print("[stage3-sandbox] %s shifts by (%.0f, %.0f) m: ankle drift %.4f m, knee change %.4f deg" %
+			[label, offset.x, offset.z, worst_drift, worst_knee])
+		if viewport != null:
+			viewport.queue_free()
+		actor.queue_free()
+		origin.queue_free()
+		await process_frame
+	# Walking into a shift must not change the solved legs: the same gait without a
+	# shift is the reference. It also carries the support anchor of the stance lock.
+	var reference: Dictionary = await _walk_knees_through_origin(height, city, profile, false)
+	var shifted: Dictionary = await _walk_knees_through_origin(height, city, profile, true)
+	var worst := 0.0
+	for index in reference["knees"].size():
+		worst = maxf(worst, absf(shifted["knees"][index] - reference["knees"][index]))
+	_expect(int(shifted["shift_frame"]) > 0 and worst < 0.5,
+		"400 m gait solves the same legs with and without the shift at frame %d (largest knee difference %.3f deg)" %
+		[shifted["shift_frame"], worst])
+	print("[stage3-sandbox] 400 m walking shift at frame %d: largest knee difference %.4f deg" % [shifted["shift_frame"], worst])
+
+
+func _walk_knees_through_origin(height: GigantTerrainHeight, city: GigantCityGenerator,
+		profile: GigantQualityProfile, shifts: bool) -> Dictionary:
+	const SEED := 20261204
+	const DT := 1.0 / 60.0
+	var origin := GigantFloatingOrigin.new()
+	root.add_child(origin)
+	var actor := Actor.new()
+	root.add_child(actor)
+	actor.setup(height, origin, [], GigantWorldCore.new())
+	origin.register_node(actor)
+	actor.commit_collision(GigantGiantSimulation.get_profile(3), 4)
+	var sim := GigantGiantSimulation.new()
+	sim.setup(profile, height, city, SEED, 3, 0, 0, Vector3(0.0, 0.0, 500.0))
+	var knees: Array[float] = []
+	var shift_frame := -1
+	for frame in 60:
+		sim.step_controlled(DT, Vector2.DOWN)
+		actor.present(sim.get_state(), DT)
+		if shifts and origin.update_reference_position(actor.global_position):
+			shift_frame = frame
+		await process_frame
+		var solve: Dictionary = actor.ik.get_last_solve()
+		for foot in 2:
+			knees.append(_knee_degrees(solve.feet[foot]))
+	actor.queue_free()
+	origin.queue_free()
+	await process_frame
+	return {"knees": knees, "shift_frame": shift_frame}
 
 
 func _test_live_walk(paths: Array[String]) -> void:

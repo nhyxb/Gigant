@@ -161,6 +161,10 @@ func setup(world_height: GigantTerrainHeight, origin: GigantFloatingOrigin, path
 
 func _on_origin_shifted(offset: Vector3) -> void:
 	ik.set_origin_global(_origin.get_origin_chunk_x(), _origin.get_origin_chunk_z(), _origin.get_origin_offset())
+	# advance() defers the IK solve to after this shift, so the goals it is about to
+	# use and the model-to-world override must follow the nodes into the new frame.
+	ik.shift_local_frame(offset)
+	_skeleton_in_world.origin += offset
 	_solved_root += offset
 	_support_anchor += offset
 	_stop_support_world += offset
@@ -170,6 +174,11 @@ func _on_origin_shifted(offset: Vector3) -> void:
 	for foot: Dictionary in _solved:
 		if foot.get("solved", false):
 			foot["sole"] = foot["sole"] + offset
+	for contact: Dictionary in _contacts:
+		if not contact.is_empty():
+			var frame: Transform3D = contact["frame"]
+			frame.origin += offset
+			contact["frame"] = frame
 
 
 func _capture_ik() -> void:

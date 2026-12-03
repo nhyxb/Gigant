@@ -28,6 +28,10 @@ public:
 	void set_foot_goal(int p_foot, bool p_override, const Vector3 &p_sole, bool p_grounded,
 			bool p_keep_pitch = false);
 	void set_world_transform_override(bool p_enabled, const Transform3D &p_transform);
+	/// The cached foot goals and the world transform override are stored in the local
+	/// frame of the floating origin. advance() defers the solve to later in the frame,
+	/// after a shift, so they must move with the managed nodes.
+	void shift_local_frame(const Vector3 &p_offset);
 	void set_proxy_mask(uint32_t p_mask);
 	void set_timing_enabled(bool p_enabled);
 	Dictionary get_last_solve() const;

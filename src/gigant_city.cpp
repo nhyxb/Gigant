@@ -33,10 +33,6 @@ int64_t ceil_div_i64(int64_t p_a, int64_t p_b) {
 constexpr uint64_t K_DOMAIN = 0xC2B2AE3D27D4EB4FULL;
 constexpr uint64_t K_MIX = 0x165667B19E3779F9ULL;
 
-constexpr uint64_t LBL_ANCHOR = 1;
-constexpr uint64_t LBL_JITTER_X = 2;
-constexpr uint64_t LBL_JITTER_Z = 3;
-constexpr uint64_t LBL_RADIUS = 4;
 constexpr uint64_t LBL_SECTOR = 5;
 constexpr uint64_t LBL_INDUSTRY = 6;
 constexpr uint64_t LBL_CORRIDOR = 7;
@@ -138,66 +134,7 @@ double GigantCityGenerator::_layer_at(double p_wx, double p_wz, const char *p_la
 // ---- L1：聚落锚点（ADR-16 §4）----
 
 void GigantCityGenerator::_city_anchor(int64_t p_l1_x, int64_t p_l1_z, CityAnchor &r_out) const {
-	r_out = CityAnchor(); // radius == 0 → 不存在
-
-	uint64_t h = domain(LBL_ANCHOR);
-	h = mix64(h, (uint64_t)CITY_ALGORITHM_VERSION);
-	h = mix64(h, (uint64_t)world_seed);
-	h = mix64(h, (uint64_t)p_l1_x);
-	h = mix64(h, (uint64_t)p_l1_z);
-	const double roll = h01(h);
-	// Even a shallow bank cannot admit this roll; skip terrain sampling.
-	if (roll >= ANCHOR_P_BASE + ANCHOR_P_SHALLOW_BONUS) {
-		return;
-	}
-
-	// 抖动：±5632 m（8192 − R_max=2560 → 城市完整落于本 L1 格内）。
-	const int64_t jx = (int64_t)std::floor(h01(mix64(h, LBL_JITTER_X)) * (2.0 * ANCHOR_JITTER_MAX_M))
-			- (int64_t)ANCHOR_JITTER_MAX_M;
-	const int64_t jz = (int64_t)std::floor(h01(mix64(h, LBL_JITTER_Z)) * (2.0 * ANCHOR_JITTER_MAX_M))
-			- (int64_t)ANCHOR_JITTER_MAX_M;
-	const int64_t ax = p_l1_x * L1_CELL_M + L1_CELL_M / 2 + jx;
-	const int64_t az = p_l1_z * L1_CELL_M + L1_CELL_M / 2 + jz;
-
-	// 深河道禁城；浅滩平地概率加成（与宏观河谷浅滩正联动）。
-	const double river = _layer_at((double)ax, (double)az, "river");
-	if (river <= ANCHOR_RIVER_REJECT_M) {
-		return;
-	}
-	double p = ANCHOR_P_BASE;
-	if (river >= ANCHOR_SHALLOW_LO && river <= ANCHOR_SHALLOW_HI) {
-		p += ANCHOR_P_SHALLOW_BONUS;
-	}
-	if (roll >= p) {
-		return; // 本 L1 格无城市（密度自然稀疏化）
-	}
-
-	// 远域山脊避让。
-	const double ridge = _layer_at((double)ax, (double)az, "ridge");
-	if (ridge >= ANCHOR_RIDGE_REJECT_M) {
-		return;
-	}
-
-	// 过陡山坡禁城：中心 ±128 m 四方向最大坡度。
-	const double hc = _height_at((double)ax, (double)az);
-	double max_grade = 0.0;
-	const int64_t dirs[4][2] = { { 128, 0 }, { -128, 0 }, { 0, 128 }, { 0, -128 } };
-	for (int i = 0; i < 4; i++) {
-		const double hn = _height_at((double)(ax + dirs[i][0]), (double)(az + dirs[i][1]));
-		const double g = std::abs(hn - hc) / 128.0;
-		if (g > max_grade) {
-			max_grade = g;
-		}
-	}
-	if (max_grade > ANCHOR_MAX_GRADE) {
-		return;
-	}
-
-	r_out.l1_x = p_l1_x;
-	r_out.l1_z = p_l1_z;
-	r_out.ax = ax;
-	r_out.az = az;
-	r_out.radius = CITY_R_MIN_M + h01(mix64(h, LBL_RADIUS)) * CITY_R_SPAN_M;
+	r_out = height->sample_city_anchor(world_seed, p_l1_x, p_l1_z);
 }
 
 void GigantCityGenerator::_gather_cities(int64_t p_chunk_x, int64_t p_chunk_z,

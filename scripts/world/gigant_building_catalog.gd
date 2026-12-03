@@ -229,7 +229,8 @@ static func load_and_register(
 		renderer: GigantCityRenderer,
 		external_root: String = "res://assets/external/LowPolyJapaneseTownBuildings",
 		force_whitebox: bool = false,
-		is_mobile: bool = false) -> Dictionary:
+		is_mobile: bool = false,
+		lightweight_lod2: bool = false) -> Dictionary:
 	assert(renderer != null, "GigantBuildingCatalog: renderer must not be null")
 	renderer.set_foundation_depth_m(FOUNDATION_DEPTH_M)
 
@@ -307,7 +308,7 @@ static func load_and_register(
 					var res2 := _load_and_normalize_glb(p2, shared_palette_mat, shared_glass_mat)
 					lod2_mesh = res2.get("mesh", null)
 					ext_has_lod2 = (lod2_mesh != null)
-				if is_mobile or lod2_mesh == null:
+				if is_mobile or lightweight_lod2 or lod2_mesh == null:
 					lod2_mesh = _build_styled_japanese_lod2(bid, nat_size, shared_palette_mat)
 					styled_lod2_count += 1
 				else:
@@ -359,6 +360,8 @@ static func load_and_register(
 
 	# 共享远景与桥梁占位池（零外部依赖，单材质低面数）。
 	var s0_far_mesh := _build_s0_far_unit_mesh()
+	var s0_far_mat := ShaderMaterial.new()
+	s0_far_mat.shader = preload("res://assets/shaders/gigant_building_far.gdshader")
 	var s1_proxy_mesh := _build_s1_proxy_unit_mesh()
 	var s1_proxy_mat := ShaderMaterial.new()
 	s1_proxy_mat.shader = preload("res://assets/shaders/gigant_city_proxy.gdshader")
@@ -373,7 +376,7 @@ static func load_and_register(
 	var s0_far_cap := 8192 if is_mobile else 24576
 	var s1_proxy_cap := 4096 if is_mobile else 16384
 	renderer.setup_shared_pools(
-			s0_far_mesh, shared_whitebox_mat, s0_far_cap,
+			s0_far_mesh, s0_far_mat, s0_far_cap,
 			s1_proxy_mesh, s1_proxy_mat, s1_proxy_cap,
 			bridge_mesh, bridge_mat, 1024)
 
@@ -743,6 +746,16 @@ static func _build_styled_japanese_lod2(
 			_append_uv_box(op, Vector3(0.0, by, 0.0), Vector3(w + 0.12, bh, d + 0.12), band_uv)
 		_append_uv_gable(op, Vector3(0.0, wall_h + roof_h * 0.5, 0.0),
 				Vector3(w + 0.55, roof_h, d + 0.45), roof_uv, wall_uv)
+		var workshop := bid == "tb_warehouse_workshop_01"
+		var door_w := w * (0.34 if workshop else 0.19)
+		var door_h := minf(wall_h * (0.65 if workshop else 0.48), 3.8)
+		_append_uv_box(op, Vector3(0.0, door_h * 0.5, d * 0.5 + 0.06),
+				Vector3(door_w, door_h, 0.16), band_uv)
+		_append_uv_box(op, Vector3(0.0, door_h + 0.14, d * 0.5 + 0.17),
+				Vector3(door_w + 0.45, 0.22, 0.48), accent_uv)
+		if workshop:
+			_append_uv_box(op, Vector3(0.0, door_h * 0.40, d * 0.5 + 0.15),
+					Vector3(door_w, 0.14, 0.12), METAL_UV)
 	else:
 		var wall_h := maxf(2.4, h * 0.90)
 		var pent_h := maxf(0.8, h - wall_h)
@@ -759,6 +772,10 @@ static func _build_styled_japanese_lod2(
 		if use_shop_awning:
 			_append_uv_box(op, Vector3(0.0, minf(3.0, wall_h * 0.32), 0.0),
 					Vector3(w + 0.72, 0.52, d + 0.72), accent_uv)
+		elif bid == "tb_house_modern_2f_01":
+			var entrance_h := minf(2.5, wall_h * 0.55)
+			_append_uv_box(op, Vector3(-w * 0.24, entrance_h * 0.5, d * 0.5 + 0.08),
+					Vector3(w * 0.16, entrance_h, 0.20), accent_uv)
 
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
@@ -830,10 +847,8 @@ static func _append_uv_gable(buf: MeshBuf, center: Vector3, size: Vector3,
 
 static func _build_s0_far_unit_mesh() -> ArrayMesh:
 	var buf := MeshBuf.new()
-	# 远景单体体量：深色地基裙边 + 压暗屋顶面防止正午惨白反光（vertex_color × instance.color）
-	_append_proxy_box(buf, Vector3(0.0, -0.15, 0.0), Vector3(0.96, 0.30, 0.96), Color(0.32, 0.31, 0.30))
-	_append_proxy_box(buf, Vector3(0.0, 0.46, 0.0), Vector3(1.0, 0.92, 1.0), Color(0.92, 0.91, 0.90))
-	_append_proxy_box(buf, Vector3(0.0, 0.96, 0.0), Vector3(0.68, 0.08, 0.68), Color(0.56, 0.56, 0.58))
+	# The foundation and dark roof are shaded on the same six faces.
+	_append_proxy_box(buf, Vector3(0.0, 0.35, 0.0), Vector3(1.0, 1.30, 1.0), Color.WHITE)
 
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)

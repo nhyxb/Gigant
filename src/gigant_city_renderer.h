@@ -86,7 +86,8 @@ public:
 	void on_s1_chunk_unloaded(int64_t p_chunk_x, int64_t p_chunk_z);
 
 	/// 相机移动更新 S0 动态 LOD（移动 >= 16 m 触发增量重评）。
-	int64_t update_camera_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset);
+	int64_t update_camera_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset,
+			double p_giant_height_m = 0.0, double p_pullback_m = 0.0);
 
 	/// Trim a follow camera's local-space offset against nearby streamed bounds.
 	Vector3 clip_camera_local(const Vector3 &p_anchor, const Vector3 &p_camera, double p_clearance) const;
@@ -211,6 +212,9 @@ private:
 	double last_lod_eval_gx = 0.0;
 	double last_lod_eval_gy = 0.0;
 	double last_lod_eval_gz = 0.0;
+	double lod1_extension_m = 0.0;
+	double lod2_extension_m = 0.0;
+	double last_lod2_extension_m = 0.0;
 	bool lod_eval_valid = false;
 	int64_t origin_chunk_x = 0;
 	int64_t origin_chunk_z = 0;

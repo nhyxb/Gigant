@@ -386,10 +386,10 @@ func _check_streaming_and_destruction() -> void:
 	# Keep the sound batching check on a deliberately dense seated footprint.
 	# A walking footprint is now allowed to touch just one building at a time.
 	var audible := _authority()
-	var at := _coordinate(anchor.anchor_wx, anchor.anchor_wz)
+	var at := _coordinate(home.pos_wx, home.pos_wz)
 	audible.set_listener(at.chunk_x, at.chunk_z, at.offset)
 	_expect(audible.submit_contact(SEAT, 1, 3, at.chunk_x, at.chunk_z, at.offset, 0.0),
-			"seated footprint at the city centre")
+			"seated footprint in a residential block")
 	var local_impact: Dictionary = audible.drain_impacts()[0]
 	var groups := 0
 	var counts := 0

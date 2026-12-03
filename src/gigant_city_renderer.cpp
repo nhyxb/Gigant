@@ -151,11 +151,11 @@ bool GigantCityRenderer::register_archetype(int64_t p_arch_id, int64_t p_zone_ma
 	if (arch.pool_ids[0] < 0) {
 		return false;
 	}
-	if (p_lod1.is_valid() && p_lod1 != p_lod0) {
+	if (p_lod1.is_valid() && p_lod1 != p_lod0 && p_lod1 != p_lod2) {
 		arch.pool_ids[1] = _create_pool_entry(prefix + String("_LOD1"), (int32_t)p_arch_id, LOD_1,
 				p_lod1, Ref<Material>(), p_pool_capacity, false, lod1_cast_shadow);
 	}
-	if (p_lod2.is_valid() && p_lod2 != p_lod1 && p_lod2 != p_lod0) {
+	if (p_lod2.is_valid() && p_lod2 != p_lod0) {
 		arch.standard_lod2 = p_lod2;
 		arch.palette_lod2 = p_palette_lod2;
 		arch.pool_ids[2] = _create_pool_entry(prefix + String("_LOD2"), (int32_t)p_arch_id, LOD_2,
@@ -242,65 +242,23 @@ int32_t GigantCityRenderer::_choose_lod_tier(const Archetype &p_arch, double p_d
 	if (palette_only && p_arch.pool_ids[2] >= 0) {
 		return LOD_2;
 	}
-	int32_t ideal = LOD_0;
-	if (p_current_tier < 0) {
-		if (p_dist <= lod0_m) {
-			ideal = LOD_0;
-		} else if (p_dist <= lod1_m) {
-			ideal = LOD_1;
-		} else if (p_dist <= lod2_m) {
-			ideal = LOD_2;
-		} else {
-			ideal = LOD_S0_FAR;
+	const auto band = [p_current_tier](int32_t p_boundary) {
+		if (p_current_tier < 0) {
+			return 0.0;
 		}
-	} else {
-		ideal = p_current_tier;
-		if (p_current_tier == LOD_0) {
-			if (p_dist > lod0_m + LOD_HYSTERESIS_M) {
-				ideal = (p_dist <= lod1_m) ? LOD_1 : (p_dist <= lod2_m ? LOD_2 : LOD_S0_FAR);
-			}
-		} else if (p_current_tier == LOD_1) {
-			if (p_dist < lod0_m - LOD_HYSTERESIS_M) {
-				ideal = LOD_0;
-			} else if (p_dist > lod1_m + LOD_HYSTERESIS_M) {
-				ideal = (p_dist <= lod2_m) ? LOD_2 : LOD_S0_FAR;
-			}
-		} else if (p_current_tier == LOD_2) {
-			if (p_dist < lod1_m - LOD_HYSTERESIS_M) {
-				ideal = (p_dist < lod0_m - LOD_HYSTERESIS_M) ? LOD_0 : LOD_1;
-			} else if (p_dist > lod2_m + LOD_HYSTERESIS_M) {
-				ideal = LOD_S0_FAR;
-			}
-		} else {
-			if (p_dist < lod2_m - LOD_HYSTERESIS_M) {
-				if (p_dist < lod0_m - LOD_HYSTERESIS_M) {
-					ideal = LOD_0;
-				} else if (p_dist < lod1_m - LOD_HYSTERESIS_M) {
-					ideal = LOD_1;
-				} else {
-					ideal = LOD_2;
-				}
-			}
-		}
-	}
-
-	if (ideal == LOD_0) {
+		return p_current_tier <= p_boundary ? LOD_HYSTERESIS_M : -LOD_HYSTERESIS_M;
+	};
+	if (p_dist <= lod0_m + band(LOD_0)) {
 		return LOD_0;
 	}
-	if (ideal == LOD_1) {
+	if (p_dist <= lod1_m + lod1_extension_m + band(LOD_1)) {
 		if (p_arch.pool_ids[1] >= 0) {
 			return LOD_1;
 		}
-		return LOD_0;
+		return p_arch.pool_ids[2] >= 0 ? LOD_2 : LOD_0;
 	}
-	if (ideal == LOD_2) {
-		if (p_arch.pool_ids[2] >= 0) {
-			return LOD_2;
-		}
-		if (s0_far_pool_id >= 0) {
-			return LOD_S0_FAR;
-		}
-		return (p_arch.pool_ids[1] >= 0) ? LOD_1 : LOD_0;
+	if (p_dist <= lod2_m + lod2_extension_m + band(LOD_2) && p_arch.pool_ids[2] >= 0) {
+		return LOD_2;
 	}
 	if (s0_far_pool_id >= 0) {
 		return LOD_S0_FAR;
@@ -1043,7 +1001,7 @@ void GigantCityRenderer::on_s1_chunk_unloaded(int64_t p_chunk_x, int64_t p_chunk
 }
 
 int64_t GigantCityRenderer::update_camera_global(int64_t p_chunk_x, int64_t p_chunk_z,
-		const Vector3 &p_offset) {
+		const Vector3 &p_offset, double p_giant_height_m, double p_pullback_m) {
 	int64_t cx = p_chunk_x;
 	int64_t cz = p_chunk_z;
 	double ox = (double)p_offset.x;
@@ -1052,18 +1010,24 @@ int64_t GigantCityRenderer::update_camera_global(int64_t p_chunk_x, int64_t p_ch
 	cam_gx = (double)cx * (double)CHUNK_M + ox;
 	cam_gz = (double)cz * (double)CHUNK_M + oz;
 	cam_gy = (double)p_offset.y;
+	const double blend = std::clamp((p_giant_height_m - 50.0) / 50.0, 0.0, 1.0);
+	// Only the inexpensive mid-range meshes gain the full pullback allowance.
+	lod1_extension_m = blend * std::min(p_pullback_m * 0.12, 12.0);
+	lod2_extension_m = blend * std::min(p_giant_height_m * 0.95 + p_pullback_m * 0.45, 190.0);
 
 	if (lod_eval_valid) {
 		const double dx = cam_gx - last_lod_eval_gx;
 		const double dy = cam_gy - last_lod_eval_gy;
 		const double dz = cam_gz - last_lod_eval_gz;
-		if (dx * dx + dy * dy + dz * dz < LOD_EVAL_MOVE_M * LOD_EVAL_MOVE_M) {
+		if (dx * dx + dy * dy + dz * dz < LOD_EVAL_MOVE_M * LOD_EVAL_MOVE_M &&
+				std::abs(lod2_extension_m - last_lod2_extension_m) < LOD_HYSTERESIS_M * 0.5) {
 			return 0;
 		}
 	}
 	last_lod_eval_gx = cam_gx;
 	last_lod_eval_gy = cam_gy;
 	last_lod_eval_gz = cam_gz;
+	last_lod2_extension_m = lod2_extension_m;
 	lod_eval_valid = true;
 
 	int64_t switched = 0;
@@ -1344,8 +1308,8 @@ void GigantCityRenderer::_bind_methods() {
 			&GigantCityRenderer::on_s1_chunk_loaded);
 	ClassDB::bind_method(D_METHOD("on_s1_chunk_unloaded", "chunk_x", "chunk_z"),
 			&GigantCityRenderer::on_s1_chunk_unloaded);
-	ClassDB::bind_method(D_METHOD("update_camera_global", "chunk_x", "chunk_z", "offset"),
-			&GigantCityRenderer::update_camera_global);
+	ClassDB::bind_method(D_METHOD("update_camera_global", "chunk_x", "chunk_z", "offset", "giant_height_m", "pullback_m"),
+			&GigantCityRenderer::update_camera_global, DEFVAL(0.0), DEFVAL(0.0));
 	ClassDB::bind_method(D_METHOD("clip_camera_local", "anchor", "camera", "clearance"),
 			&GigantCityRenderer::clip_camera_local);
 	ClassDB::bind_method(D_METHOD("on_origin_shifted", "offset"),

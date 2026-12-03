@@ -94,7 +94,7 @@ func setup(force_whitebox: bool) -> bool:
 	else:
 		city_renderer.configure_lod_distances(48.0, 140.0, 360.0, false)
 	catalog_report = Catalog.load_and_register(city_renderer,
-			"res://assets/external/LowPolyJapaneseTownBuildings", force_whitebox, mobile)
+			"res://assets/external/LowPolyJapaneseTownBuildings", force_whitebox, mobile, true)
 	if not stream.setup(profile, height):
 		return false
 	stream.set_city_generator(city)
@@ -209,7 +209,9 @@ func update_view(actor: Node3D, camera: Camera3D, view_transform: Transform3D, g
 		metrics_horizon_usec = Time.get_ticks_usec() - started
 	_update_macro_view(visual_height, camera_position, view, camera.far, delta)
 	stream.set_center_global(center["chunk_x"], center["chunk_z"], center["offset"])
-	city_renderer.update_camera_global(view["chunk_x"], view["chunk_z"], view["offset"])
+	var lod_height := visual_height if giant_observer and giant_height_m < PALETTE_HEIGHT_M else 0.0
+	var pullback := Vector2(focus.x - camera_position.x, focus.z - camera_position.z).length()
+	city_renderer.update_camera_global(view["chunk_x"], view["chunk_z"], view["offset"], lod_height, pullback)
 	_update_footprints(camera, view_transform)
 	var effect_origin: Vector3 = origin.get_origin_offset()
 	effects.set_origin(origin.get_origin_chunk_x(), origin.get_origin_chunk_z(), effect_origin)

@@ -104,15 +104,22 @@ func _run_direct_tests() -> void:
 	_expect(true, "双实例 setup 成功")
 
 	_check_version_contract()
+	_check_regional_city_coverage()
+	_check_connected_city_regions()
 
-	# 定位测试城市（3×3 L1 格环扫；L1 格 16 km）。
+	# 定位测试城市（最多扫描 3 圈 L1 格）。
 	_city = _gen_a.find_city_near(0, 0, 3)
-	_expect(bool(_city.get("exists", false)), "原点周边 48 km 内存在城市锚点（L1 宏观节奏）")
+	_expect(bool(_city.get("exists", false)), "原点周边 3 圈 L1 格内存在城市锚点")
 	if not bool(_city.get("exists", false)):
 		return
 	print("[city] 城市锚点：wx=%s wz=%s R=%s m（chunk %s,%s）" % [
 			_city["anchor_wx"], _city["anchor_wz"], _city["radius_m"], _city["chunk_x"], _city["chunk_z"]])
 
+	var populated_chunk = _find_populated_chunk(Vector2i(_city["chunk_x"], _city["chunk_z"]))
+	_expect(populated_chunk != null, "锚点附近有建筑可供 ID 和缓存检查")
+	if populated_chunk == null:
+		return
+	_sched_city_chunk = populated_chunk
 	_check_determinism_bitwise()
 	_check_far_coordinates()
 	_check_zones_and_roads()
@@ -122,9 +129,9 @@ func _run_direct_tests() -> void:
 
 
 func _check_version_contract() -> void:
-	_expect(GigantCityGenerator.get_city_algorithm_version() == 1, "CITY_ALGORITHM_VERSION == 1（ADR-16 §3）")
+	_expect(GigantCityGenerator.get_city_algorithm_version() == 3, "CITY_ALGORITHM_VERSION == 3（ADR-16）")
 	_expect(GigantCityGenerator.get_building_id_version() == 1, "BUILDING_ID_VERSION == 1（ADR-16 §3）")
-	_expect(GigantCityGenerator.get_l1_cell_m() == 16384, "L1 格 16384 m ∈10–50 km（ADR-16 §2）")
+	_expect(GigantCityGenerator.get_l1_cell_m() == 12288, "L1 格 12288 m ∈10–50 km（ADR-16）")
 	_expect(GigantCityGenerator.get_block_size_m() == 128, "街区 128 m ∈64–256 m（ADR-16 §2）")
 	_expect(GigantCityGenerator.get_surface_cells_per_side() == 16, "地表控制 16×16 @4 m（ADR-16 §9）")
 	var stats := _gen_a.get_stats()
@@ -132,6 +139,94 @@ func _check_version_contract() -> void:
 			and abs(float(stats["block_max_grade"]) - 0.25) < 1e-9
 			and abs(float(stats["block_river_reject_m"]) + 0.8) < 1e-9,
 		"禁建阈值与 ADR-16 §4/§7 一致（锚点坡 0.15 / 街区坡 0.25 / 河道 −0.8 m）")
+
+
+func _check_regional_city_coverage() -> void:
+	# Same 393.216 km square as version 1: 104 cities, 9.807 km² mean nominal area.
+	var cell_m := GigantCityGenerator.get_l1_cell_m()
+	@warning_ignore("integer_division")
+	var chunks_per_cell := cell_m / CHUNK_M
+	@warning_ignore("integer_division")
+	var half_cells := 196608 / cell_m
+	var count := 0
+	var total_area_km2 := 0.0
+	var radii_in_range := true
+	for z in range(-half_cells, half_cells):
+		for x in range(-half_cells, half_cells):
+			var anchor := _gen_a.find_city_near(x * chunks_per_cell, z * chunks_per_cell, 0)
+			if not anchor.exists:
+				continue
+			var radius: float = anchor.radius_m
+			radii_in_range = radii_in_range and radius >= 2048.0 and radius <= 3840.0
+			total_area_km2 += PI * radius * radius / 1e6
+			count += 1
+	var mean_area_km2 := total_area_km2 / maxi(count, 1)
+	_expect(count > 208 and count < 4 * half_cells * half_cells, "同区域城市数量至少翻倍并保有荒野（%d 座）" % count)
+	_expect(radii_in_range and mean_area_km2 > 19.614, "半径符合新版范围，平均名义面积至少翻倍（%.3f km²）" % mean_area_km2)
+
+
+func _check_connected_city_regions() -> void:
+	var cell := float(GigantCityGenerator.get_l1_cell_m())
+	var extent := Vector2(50000, 50000)
+	for seed in [SEED, SEED + 1, 93241]:
+		var terrain := GigantTerrainHeight.new()
+		terrain.world_seed = seed
+		var generator := GigantCityGenerator.new()
+		_expect(generator.setup(seed, terrain), "初始化城市群样本")
+		for centre in [Vector2.ZERO, Vector2(100000, -100000), Vector2(-100000, 100000)]:
+			var window := Rect2(centre - extent, extent * 2.0)
+			var first := (window.position / cell).floor()
+			var last := (window.end / cell).floor()
+			var links := {}
+			var corridors := {}
+			for z in range(int(first.y), int(last.y) + 1):
+				for x in range(int(first.x), int(last.x) + 1):
+					var a := generator.find_city_near(floori(x * cell / CHUNK_M), floori(z * cell / CHUNK_M), 0)
+					if not a.exists or not window.has_point(Vector2(a.anchor_wx, a.anchor_wz)):
+						continue
+					links[Vector2i(a.anchor_wx, a.anchor_wz)] = []
+					for road: Dictionary in generator.generate_chunk(a.chunk_x, a.chunk_z).corridors:
+						corridors[road.id] = road
+			var inside_edges := 0
+			for road: Dictionary in corridors.values():
+				var a := Vector2i(road.ax, road.az)
+				var b := Vector2i(road.bx, road.bz)
+				if a in links and b in links:
+					links[a].append(b)
+					links[b].append(a)
+					inside_edges += 1
+			var largest := _largest_city_group(links)
+			_expect(links.size() >= 30 and largest >= 20 and inside_edges >= 40,
+					"100 km 城市群 seed=%d center=%s 城市=%d 最大连通群=%d 走廊=%d" %
+					[seed, centre, links.size(), largest, inside_edges])
+
+
+func _largest_city_group(links: Dictionary) -> int:
+	var visited := {}
+	var largest := 0
+	for start: Vector2i in links:
+		if start in visited:
+			continue
+		var pending: Array[Vector2i] = [start]
+		visited[start] = true
+		var size := 0
+		while not pending.is_empty():
+			var point: Vector2i = pending.pop_back()
+			size += 1
+			for next: Vector2i in links[point]:
+				if next not in visited:
+					visited[next] = true
+					pending.append(next)
+		largest = maxi(largest, size)
+	return largest
+
+
+func _find_populated_chunk(anchor: Vector2i) -> Variant:
+	for z in range(anchor.y - 4, anchor.y + 5):
+		for x in range(anchor.x - 4, anchor.x + 5):
+			if not _gen_a.generate_chunk(x, z).buildings.is_empty():
+				return Vector2i(x, z)
+	return null
 
 
 func _check_determinism_bitwise() -> void:
@@ -202,10 +297,12 @@ func _check_zones_and_roads() -> void:
 	#（扇区扰动 ±18% 与工业区 2/8 扇区都要求全方向覆盖）。
 	var base_l1_x := int(_city["l1_x"])
 	var base_l1_z := int(_city["l1_z"])
+	@warning_ignore("integer_division")
+	var chunks_per_cell := GigantCityGenerator.get_l1_cell_m() / CHUNK_M
 	var cities: Array = []
 	for l1z in range(base_l1_z - 1, base_l1_z + 2):
 		for l1x in range(base_l1_x - 1, base_l1_x + 2):
-			var probe := _gen_a.find_city_near(l1x * 256 + 128, l1z * 256 + 128, 0)
+			var probe := _gen_a.find_city_near(l1x * chunks_per_cell, l1z * chunks_per_cell, 0)
 			if bool(probe.get("exists", false)):
 				cities.append(probe)
 	_expect(cities.size() >= 2, "城市 3×3 L1 格内至少 2 座城市（聚落密度节奏成立，实际 %d）" % cities.size())
@@ -395,7 +492,7 @@ func _check_ids_and_timing() -> void:
 	# ID 非顺增序列（哈希雪崩；严禁加载顺序自增的旁证）。
 	var acx := int(_city["chunk_x"])
 	var acz := int(_city["chunk_z"])
-	var center := _gen_a.generate_chunk(acx, acz)
+	var center := _gen_a.generate_chunk(_sched_city_chunk.x, _sched_city_chunk.y)
 	var ids: Array = []
 	for b in center["buildings"]:
 		ids.append(int(b["id"]))
@@ -406,7 +503,7 @@ func _check_ids_and_timing() -> void:
 	# 属性随 seed 变化（非常量）。
 	var gen_c := GigantCityGenerator.new()
 	gen_c.setup(SEED + 1, _height)
-	var other := gen_c.generate_chunk(acx, acz)
+	var other := gen_c.generate_chunk(_sched_city_chunk.x, _sched_city_chunk.y)
 	var ids_other: Array = []
 	for b in other["buildings"]:
 		ids_other.append(int(b["id"]))
@@ -516,7 +613,6 @@ func _setup_scheduler() -> void:
 		return
 	_expect(true, "GigantStreamScheduler.setup 成功")
 	_sched.set_city_generator(_gen_a)
-	_sched_city_chunk = Vector2i(int(_city["chunk_x"]), int(_city["chunk_z"]))
 	_sched.set_center_global(_sched_city_chunk.x, _sched_city_chunk.y, Vector3.ZERO)
 
 
@@ -570,7 +666,7 @@ func _check_sched_lru_reuse() -> void:
 	_expect(int(st["lru_hits"]) > 0, "折返后出现 LRU 命中（%s）" % st["lru_hits"])
 	var info := _sched.get_chunk_info(S0_RING, _sched_city_chunk.x, _sched_city_chunk.y)
 	_expect(bool(info.get("active", false)) and bool(info["from_cache"]),
-		"城市锚点区块经 LRU 缓存重挂（from_cache=true）")
+			"有建筑的城区块经 LRU 缓存重挂（from_cache=true）")
 	_expect(bool(info["has_city"]) and int(info["city_buildings"]) > 0,
 		"LRU 重挂后城市负载随缓存复用（%s 栋）" % info["city_buildings"])
 

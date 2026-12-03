@@ -25,13 +25,12 @@ namespace godot {
 ///   * hills ：256 m 波长丘陵 + floor 量化台地（幅值 ~12 m，平滑阶地）；
 ///   * river ：512 m 波长 ridged 河谷网（1−|n| 脊线取谷线），谷底浅滩缓坡下切 ≤4 m
 ///             （设计文档 §三.4：河流设为可涉水浅滩）；
-///   * ridge ：2048 m 波长远景山脊，幅值随离原点距离 0 → 250 m 平滑渐升（1.5–4.5 km 门控，
-///             近域缓丘河谷、外围成山；幅值/波长比约束宏观坡度，巨人可通行）。
+///   * ridge ：2048 m 山脊受 65536 m 盆地／山脉带调幅，按 1.5–4.5 km 门控平滑渐入。
 ///   * crater：CraterStamp 渲染层陨坑差分（ADR-05 §3.2：渲染层为权威数据源；纯算术四次碗形
 ///             (1−e²)²，跨端按位一致——cos 剖面仅存于 PoC-04 存档类）。
 ///
 /// 波长 > 64 m 的层不经过 GigantLatticeNoise.sample_global_2d 的 [1,64] m 格点限制，改以
-/// int64 世界格点 + double 小数分解直调 sample_2d（2 的幂波长 ≤ 2048 m，分解精确，
+/// int64 世界格点 + double 小数分解直调 sample_2d（2 的幂波长 ≤ 65536 m，分解精确，
 /// 不触碰 ADR-09 冻结契约，仅复用其哈希与 quintic fade）。
 ///
 /// 精度合同（ADR-08）：int64 区块坐标；游戏世界 ±2^24 m 内换算无损。整数米采样
@@ -42,7 +41,7 @@ class GigantTerrainHeight : public RefCounted {
 
 public:
 	/// 高度函数版本号（ADR-15 §6.4）：任何层参数/形态/常数变更必须递增，旧版本语义永不原地修改。
-	static constexpr int64_t TERRAIN_HEIGHT_VERSION = 1;
+	static constexpr int64_t TERRAIN_HEIGHT_VERSION = 3;
 
 	GigantTerrainHeight();
 	~GigantTerrainHeight() override;
@@ -61,6 +60,7 @@ public:
 	static constexpr double RIVER_HALF_BAND = 0.06; ///< 谷线带（|n| ≤ 此值为谷）
 	static constexpr double RIVER_BANK_HALF_BAND = 0.11;
 	static constexpr double RIDGE_WAVELENGTH = 2048.0; ///< m
+	static constexpr double RIDGE_REGION_WAVELENGTH = 65536.0; ///< 连片盆地与山脉带
 	static constexpr double RIDGE_AMP = 250.0; ///< m（"外围 0–250 m 远景山脊"上限）
 	static constexpr double RIDGE_GATE_START_M = 1500.0; ///< 幅值渐升起点（离原点）
 	static constexpr double RIDGE_GATE_END_M = 4500.0; ///< 幅值满幅点（离原点）
@@ -83,6 +83,16 @@ public:
 	/// 快速采样 river 层下切深度（<= 0，m；与 sample_layers_global["river"] 精确同源）。
 	float sample_world_river(double p_wx, double p_wz) const;
 	bool is_river_bed_or_bank(double p_wx, double p_wz) const;
+
+	struct CityAnchor {
+		int64_t l1_x = 0;
+		int64_t l1_z = 0;
+		int64_t ax = 0; ///< 锚点世界坐标（整数米）
+		int64_t az = 0;
+		double radius = 0.0;
+	};
+	/// Uses the raw terrain so settlement placement and grading share one anchor.
+	CityAnchor sample_city_anchor(int64_t p_seed, int64_t p_l1_x, int64_t p_l1_z) const;
 
 	/// 分层诊断采样（测试断言各层贡献用；含 base/hills/river/ridge/crater/total）。
 	Dictionary sample_layers_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset) const;
@@ -119,10 +129,12 @@ private:
 
 	void _ensure_noise() const;
 
-	/// λ 波长格点采样：int64 世界格点 + double 小数分解 → sample_2d（2 的幂 λ ≤ 2048）。
+	/// λ 波长格点采样：int64 世界格点 + double 小数分解 → sample_2d（2 的幂 λ ≤ 65536）。
 	double _sample_layer(double p_wx, double p_wz, double p_lambda) const;
 	double _eval_raw_hills(double p_wx, double p_wz) const;
+	double _eval_ridge(double p_wx, double p_wz) const;
 	double _eval_ungraded_height(double p_wx, double p_wz) const;
+	bool _is_city_site(double p_wx, double p_wz, double p_roll) const;
 	double _eval_city_weight(double p_wx, double p_wz) const;
 
 	/// 各层贡献（不含陨坑）。

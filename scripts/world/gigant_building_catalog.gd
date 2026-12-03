@@ -6,6 +6,7 @@ extends RefCounted
 ##   * 不对 assets/external/ 使用静态 preload（公开仓库删除外部包后零报错运行）；
 ##   * 外部资源存在时复用唯一共享 palette32_tone.png StandardMaterial3D（及可选玻璃材质），
 ##     并在不修改原始 .glb 的前提下于运行期对齐底面中心原点、补足 5.0 m 地基基座防悬空；
+##   * 正式沙盒可优先用 Kenney CC0 成品楼替换近景原型（ADR-17 补充决策）。
 ##   * 缺失外部资源（或 force_whitebox = true）时自动回退至共享单材质程序化低面数白模（LOD0/LOD1）。
 
 const ZONE_SUBURB := 1
@@ -46,6 +47,31 @@ const MOBILE_HEAVY_IDS := [
 	"tb_danchi_4f_01",
 	"tb_mansion_5f_01",
 ]
+
+const KENNEY_ROOT := "res://assets/models/kenney_city"
+const KENNEY_FOUNDATION_UV := {
+	"commercial": Vector2(0.4443359375, 0.7568359375),
+	"industrial": Vector2(0.0693359375, 0.7568359375),
+	"suburban": Vector2(0.0693359375, 0.7568359375),
+}
+# Overrides only the presentation of an existing archetype; never reorder the IDs below.
+const KENNEY_BUILDINGS := {
+	"tb_tower_mansion_24f_01": "commercial/building-skyscraper-d",
+	"tb_mansion_10f_01": "commercial/building-l",
+	"tb_office_building_8f_01": "commercial/building-skyscraper-a",
+	"tb_tenant_building_7f_01": "commercial/building-f",
+	"tb_pencil_building_6f_01": "commercial/building-d",
+	"tb_shop_house_3f_01": "commercial/building-c",
+	"tb_kanban_shop_2f_01": "commercial/building-a",
+	"tb_mansion_5f_01": "commercial/building-h",
+	"tb_danchi_5f_01": "commercial/building-k",
+	"tb_danchi_4f_01": "commercial/building-g",
+	"tb_wooden_apartment_2f_01": "suburban/building-type-k",
+	"tb_warehouse_workshop_01": "industrial/building-h",
+	"tb_parking_garage_3f_01": "industrial/building-p",
+	"tb_house_tile_2f_01": "suburban/building-type-q",
+	"tb_house_modern_2f_01": "suburban/building-type-i",
+}
 
 const BUILDING_SPECS := [
 	# CBD（高层核心）
@@ -230,7 +256,8 @@ static func load_and_register(
 		external_root: String = "res://assets/external/LowPolyJapaneseTownBuildings",
 		force_whitebox: bool = false,
 		is_mobile: bool = false,
-		lightweight_lod2: bool = false) -> Dictionary:
+		lightweight_lod2: bool = false,
+		prefer_kenney: bool = false) -> Dictionary:
 	assert(renderer != null, "GigantBuildingCatalog: renderer must not be null")
 	renderer.set_foundation_depth_m(FOUNDATION_DEPTH_M)
 
@@ -258,6 +285,20 @@ static func load_and_register(
 		else:
 			use_external = false
 
+	var kenney_materials := {}
+	if prefer_kenney and not force_whitebox:
+		for kit: String in KENNEY_FOUNDATION_UV:
+			var texture := _load_texture(KENNEY_ROOT.path_join(kit).path_join("Textures/colormap.png"))
+			if texture == null:
+				continue
+			var mat := StandardMaterial3D.new()
+			mat.albedo_texture = texture
+			mat.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST
+			mat.roughness = 0.85
+			mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+			kenney_materials[kit] = mat
+
+	var kenney_ids := PackedStringArray()
 	var arch_cap := 512 if is_mobile else 1024
 	var lod0_count := 0
 	var lod1_count := 0
@@ -277,7 +318,31 @@ static func load_and_register(
 		var palette_lod2: ArrayMesh = null
 		var nat_size: Vector3 = spec["size"]
 
-		if use_external:
+		var kenney_path: String = KENNEY_BUILDINGS.get(bid, "")
+		var kit := kenney_path.get_slice("/", 0)
+		if kenney_materials.has(kit):
+			var res := _load_and_normalize_glb(KENNEY_ROOT.path_join(kenney_path + ".glb"),
+					kenney_materials[kit], null, nat_size, KENNEY_FOUNDATION_UV[kit])
+			lod0_mesh = res.get("mesh", null)
+			if lod0_mesh != null:
+				# Keep the intact façade at both close ranges. Generic index reduction drops
+				# coplanar wall panels from these atlas meshes. Separate refs keep LOD1 shadow-free.
+				lod1_mesh = lod0_mesh.duplicate() as ArrayMesh
+				var lod2_mat: StandardMaterial3D = shared_palette_mat if use_external else shared_whitebox_mat
+				lod2_mesh = _build_styled_japanese_lod2(bid, nat_size, lod2_mat)
+				kenney_ids.append(bid)
+				lod0_count += 1
+				lod1_count += 1
+				styled_lod2_count += 1
+				aabb_samples[bid] = {
+					"natural_size": nat_size,
+					"aabb": lod0_mesh.get_aabb(),
+					"surfaces": lod0_mesh.get_surface_count(),
+					"lod0_tris": lod0_mesh.surface_get_array_index_len(0) / 3,
+					"lod1_tris": lod1_mesh.surface_get_array_index_len(0) / 3,
+				}
+
+		if lod0_mesh == null and use_external:
 			var p0 := external_root.path_join("models/%s.glb" % bid)
 			var p1 := external_root.path_join("LODs/%s_LOD1.glb" % bid)
 			var p2 := external_root.path_join("LODs/%s_LOD2.glb" % bid)
@@ -387,11 +452,12 @@ static func load_and_register(
 	var ruin_ok := renderer.setup_ruin_pools(ruin_sets, ruin_material, s0_far_cap)
 
 	return {
-		"mode": "external" if use_external else "whitebox",
+		"mode": "kenney" if not kenney_ids.is_empty() else ("external" if use_external else "whitebox"),
+		"kenney_ids": kenney_ids,
 		"archetype_count": BUILDING_SPECS.size(),
 		"loaded_ids": loaded_ids,
 		"skipped_modules_verified": true,
-		"shared_material_count": 2 if use_external else 1,
+		"shared_material_count": (2 if use_external else 1) + kenney_materials.size(),
 		"shared_palette_mat": shared_palette_mat,
 		"shared_whitebox_mat": shared_whitebox_mat,
 		"s1_proxy_mat": s1_proxy_mat,
@@ -456,7 +522,9 @@ static func _collect_mesh_nodes(node: Node, parent_xf: Transform3D, out: Array) 
 static func _load_and_normalize_glb(
 		res_path: String,
 		shared_palette_mat: StandardMaterial3D,
-		shared_glass_mat: StandardMaterial3D) -> Dictionary:
+		shared_glass_mat: StandardMaterial3D,
+		target_size: Vector3 = Vector3.ZERO,
+		foundation_uv: Vector2 = SLATE_PALETTE_UV) -> Dictionary:
 	var root := _instantiate_glb_root(res_path)
 	if root == null:
 		return {}
@@ -493,6 +561,17 @@ static func _load_and_normalize_glb(
 			maxf(1.0, bb_max.y + y_shift),
 			maxf(1.0, bb_max.z - bb_min.z))
 
+	var asset_scale := Vector3.ONE
+	if target_size != Vector3.ZERO:
+		# Kenney's tile units are not metres. Fit to the original gameplay envelope.
+		shift.y = -bb_min.y
+		var extents := bb_max - bb_min
+		if extents.x <= 0.0 or extents.y <= 0.0 or extents.z <= 0.0:
+			root.free()
+			return {}
+		asset_scale = target_size / extents
+		nat_size = target_size
+
 	var op := MeshBuf.new()
 	var gl := MeshBuf.new()
 
@@ -514,12 +593,13 @@ static func _load_and_normalize_glb(
 
 			var target: MeshBuf = gl if is_glass else op
 			var base_v := target.verts.size()
+			var normal_basis := xf.basis.inverse().transposed()
 
 			for vi in range(verts.size()):
-				target.verts.append(xf * verts[vi] + shift)
-				var n := (xf.basis * norms[vi]).normalized() if vi < norms.size() else Vector3.UP
-				target.norms.append(n)
-				target.uvs.append(uvs[vi] if vi < uvs.size() else SLATE_PALETTE_UV)
+				target.verts.append((xf * verts[vi] + shift) * asset_scale)
+				var n := normal_basis * norms[vi] if vi < norms.size() else Vector3.UP
+				target.norms.append((n / asset_scale).normalized())
+				target.uvs.append(uvs[vi] if vi < uvs.size() else foundation_uv)
 
 			if indices != null and indices.size() > 0:
 				for ii in range(indices.size()):
@@ -533,10 +613,11 @@ static func _load_and_normalize_glb(
 	# 补足 5.0 m 地基基座（重叠原 -0.3 m 基脚并向下延展至 -5.0 m，共享 palette32 材质）。
 	var pw := maxf(1.0, nat_size.x - 0.16)
 	var pd := maxf(1.0, nat_size.z - 0.16)
+	var foundation_top := -0.05 if target_size == Vector3.ZERO else 0.0
 	_append_uv_box(op,
-			Vector3(0.0, (-FOUNDATION_DEPTH_M - 0.05) * 0.5, 0.0),
-			Vector3(pw, FOUNDATION_DEPTH_M - 0.05, pd),
-			SLATE_PALETTE_UV)
+			Vector3(0.0, (foundation_top - FOUNDATION_DEPTH_M) * 0.5, 0.0),
+			Vector3(pw, FOUNDATION_DEPTH_M + foundation_top, pd),
+			foundation_uv)
 
 	var out_mesh := ArrayMesh.new()
 	if not op.verts.is_empty():

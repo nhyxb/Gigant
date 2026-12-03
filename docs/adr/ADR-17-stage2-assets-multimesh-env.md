@@ -10,6 +10,12 @@
   [ADR-16](ADR-16-stage2-city-five-layers-ids.md)（L1 纯 C++ 五层确定性城市生成、`uint64` 永久建筑 ID、S1 街区 Proxy 与 16×16 @4 m 地表控制）。
 - **范围**：阶段 2 第三步——外部低模日式建筑包约定与隔离、成品楼目录映射与零依赖白模回退、S0 分组 MultiMesh 渲染与 S1 远景 Proxy 块体、桥梁锚点占位、`u_layer3_control` 路网/城市/浅滩河谷着色接入、Mobile/Forward+ 双端轻量 `WorldEnvironment` 预设、以及阶段 2 巡检场景与双端验收。**不实现**阶段 3 角色玩法与巨人漫游 AI，**不污染**正式 `scenes/main/main.tscn` 与 `project.godot`。
 
+## 补充决策：Kenney CC0 城市资源（阶段 5）
+
+- `assets/models/kenney_city/` 仅存放经许可审查的 Kenney CC0 GLB、必要调色板和各包原许可证，可以纳入仓库；不改变 `assets/external/` 不跟踪、不静态 preload 的规则。
+- 正式沙盒优先将 Kenney 成品楼映射到原有 15 个原型，保持原型顺序、楼层范围、分区、占地/高度标称尺寸和 5 m 防悬空地基。缺少单栋或其调色板时保留日式包 → 白模的逐栋回退；`--whitebox` 绕过两套模型。近景两级复用完整低模外墙（LOD1 不投影），远处保留原轻量 LOD2/S0/S1 代理；均不改变权威碰撞、楼栋 ID、城市地表或废墟。
+- 路灯、交通标牌、桥梁组件及备用成品楼作为可编辑资源，不自动布置；坡地的 Clipmap 道路和跨河的程序化桥接保持现状。不要把平面路块叠到世界道路上。
+
 ## 1. 外部资产包审计与导入隔离约定
 
 本地外部包位于 `assets/external/LowPolyJapaneseTownBuildings/`（已在 `.gitignore` 中被 `/assets/external/` 整目录忽略）。审计原始元数据（`manifest.json`、`PIVOTS.txt`、`SIZES.txt`、`LODs/LOD_LIST.txt`、`palette/palette32.json`、`palette/palette32_tone.png`、`README.md`）结论如下：

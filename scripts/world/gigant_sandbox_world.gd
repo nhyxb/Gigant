@@ -94,7 +94,7 @@ func setup(force_whitebox: bool) -> bool:
 	else:
 		city_renderer.configure_lod_distances(48.0, 140.0, 360.0, false)
 	catalog_report = Catalog.load_and_register(city_renderer,
-			"res://assets/external/LowPolyJapaneseTownBuildings", force_whitebox, mobile, true)
+			"res://assets/external/LowPolyJapaneseTownBuildings", force_whitebox, mobile, true, true)
 	if not stream.setup(profile, height):
 		return false
 	stream.set_city_generator(city)

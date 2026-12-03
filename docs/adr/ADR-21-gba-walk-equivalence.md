@@ -66,6 +66,22 @@
 - 验收不只量足底垂直高度，还要量髋、膝、踝的**实际角度变化速度**：抬脚段的角速度在七档
   必须一致，悬停段的角速度必须为 0。
 
+## 修订 R3 · 急停过渡（后脚靠前脚）与整体动作自然度
+
+**2026-12-03 决策补充：正式接入可控急停（`STOP_SWING` / `STOP_SETTLE`）并优化全身姿态自然度。**
+
+- **7 档急停烘焙库（`data/animations/gba_walk_stop.res`）**：由 `scripts/tools/bake_gba_walk_stop.gd` 驱动 `gba` 的 `STOP_SETTLE` 在 50 / 100 / 200 / 400 / 800 / 1,600 / 3,200 m 七档×左右前脚采样，仅包含标准人形骨骼旋转、骨盆位移、根前冲曲线与双脚鞋底轨迹（零外部美术资产依赖）。
+- **C++ L1 可控急停权威（`GigantGiantSimulation::simulate_controlled`）**：
+  - 玩家在行走中松开移动输入时，依据当前 `gait_phase` 进入 `STOP_SWING`（空脚按距离驱动 `Δs = Δphase · 2·stride` 完成落地）或直接进入 `STOP_SETTLE`（按 `sin(u·π/2)` 在锁定前脚上方平滑前冲 `stop_carry_distance`，随后清零回落静止）。
+  - 急停位移遵循同一可通行性检查与阻挡规则；再次输入移动、发起坐下（`request_sit_toggle()`）或切档提交时立即打断清理，不影响 AI 漫游 `step()` 的确定性轨迹。
+  - `report_contact()` 在 `STOP_SWING` / `STOP_SETTLE` 期间允许落脚提交接触破坏事件。
+- **全身表现自然度优化（`GigantGbaWalkStop` + `GigantGiantActor`）**：
+  - **姿态快照跨态混合**：待机↔行走、急停打断、站立↔坐姿切换前采样骨骼快照平滑过渡，消除瞬间跳变；
+  - **鲜活待机与放松手部**：按体型对数缩放呼吸节律、多谐波重心微摆（contrapposto）、温和胸腔/肩臂/手指自然屈曲及轻微头部视线下意识微动；
+  - **转向层级联动**：转弯走动时依据角速度驱动「头领先→胸随动→轻度内倾」，直行时贡献严格为 `0`（不改变 ADR-21 直线步态测量）；
+  - **落脚/坐地微沉冲击（Micro-Jolt）**：接触发生时施加受控阻尼下沉与胸腔回弹（生成/重生首帧不触发）；
+  - **分段坐下/起身编排**：起身与落座加入躯干前倾平衡曲线与手臂支撑/自然落位。
+
 ## 决策
 
 1. **单步位移改回 gba 值**　`stride_m = 0.27864·身高`（`HALF_STEP·身高/driver_height/CONTACT_FRACTION`），
@@ -103,8 +119,7 @@
 - 每档烘焙都由 gba 的正式代码驱动（`scripts/tools/bake_gba_walk.gd` 以 `--path ../gba` 运行），
   不是手写关键帧；公式与烘焙在七档独立对上（见上表），因此「相位→姿态」与「时钟/步幅」两条链
   都来自同一个旧实现。
-- gba 的起步/急停过渡（`STOP_SWING` / `STOP_SETTLE`、`_walk_init_step`、`_upper_body_sway_scale` 收敛）
-  属于瞬态，不在本 ADR 范围内，另行排期。
+- gba 的起步平滑与 AI 漫游步态状态仍以确定性为准：本 ADR R3 在玩家受控态（`step_controlled()`）正式接入 `STOP_SWING` / `STOP_SETTLE` 急停过渡与表现层姿态优化；AI 漫游（`step()`）保持既有确定性步进不变。
 
 ## 验证
 

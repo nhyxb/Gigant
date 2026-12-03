@@ -22,6 +22,7 @@ public:
 	static constexpr int64_t MAX_TIER = 6;
 	enum Simulation { S0, S1, S2 };
 	enum Action { WALKING, SITTING, RISING };
+	enum StopPhase { STOP_NONE = 0, STOP_SWING = 1, STOP_SETTLE = 2 };
 	enum Route { NO_ROUTE, OPEN_GROUND, SETTLEMENT, CORRIDOR, RETURN_INSIDE };
 
 	struct Position {
@@ -105,7 +106,22 @@ private:
 	bool returning = false;
 	bool controlled = false;
 	bool moving = false;
+	bool was_moving = false;
 	double action_elapsed = 0.0;
+	StopPhase stop_phase = STOP_NONE;
+	int stop_lead_foot = 0;
+	double stop_elapsed = 0.0;
+	double stop_duration = 0.0;
+	double stop_swing_start_phase = 0.0;
+	double stop_swing_target_phase = 0.0;
+	double stop_carry_distance = 0.0;
+	double stop_carry_traveled = 0.0;
+	double stop_entry_speed = 0.0;
+
+	void clear_stop();
+	void begin_stop_from_walk();
+	void begin_stop_settle(int p_lead_foot);
+	void advance_controlled_stop(double p_delta, bool p_locked);
 
 	static Position position_from(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset);
 	static Vector2 difference(const Position &p_to, const Position &p_from);
@@ -127,6 +143,7 @@ private:
 
 VARIANT_ENUM_CAST(godot::GigantGiantSimulation::Simulation);
 VARIANT_ENUM_CAST(godot::GigantGiantSimulation::Action);
+VARIANT_ENUM_CAST(godot::GigantGiantSimulation::StopPhase);
 VARIANT_ENUM_CAST(godot::GigantGiantSimulation::Route);
 
 #endif

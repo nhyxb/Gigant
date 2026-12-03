@@ -17,7 +17,7 @@
 | 纳入 | 说明 |
 | :-- | :-- |
 | 源码 | C++ GDExtension（`src/`、`SConstruct`、`gigant.gdextension`）、GDScript 胶水与测试（`scripts/`、`scenes/`、`tests/`） |
-| 配置与纯数据 | `project.godot`、`export_presets.cfg`、双端质量 Profile JSON、地形 shader、Environment 资源、仅含骨骼关键帧的步态库 `data/animations/gba_walk.res`（**不含模型/贴图/音频**） |
+| 配置与纯数据 | `project.godot`、`export_presets.cfg`、双端质量 Profile JSON、地形 shader、Environment 资源、仅含骨骼关键帧的步态/急停库 `data/animations/gba_walk.res` 与 `data/animations/gba_walk_stop.res`（**不含模型/贴图/音频**） |
 | 文档 | `AGENTS.md`、架构评审、设计文档 v3.3、ADR-05 至 ADR-21 及阶段 4 第一步实施附录 |
 
 | 排除 | 原因 |

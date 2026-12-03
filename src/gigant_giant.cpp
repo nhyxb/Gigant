@@ -32,6 +32,10 @@ constexpr double GBA_SWING_HOLD_PER_SQRT = 1.18; // SWING_HOLD_PER_SQRT
 constexpr double GBA_GIANT_WALK = 7.0; // rules.rs::GIANT_WALK（玩家巨人）
 // 落脚鞋底侧向偏移 / 身高，取自烘焙轨迹实测（静止踝位 0.0425，落脚 0.0420）。
 constexpr double GBA_SOLE_LATERAL_RATIO = 0.0420;
+// 急停双脚支撑窗口与落脚目标相位（与 gba_walk_stop.res 及 ADR-21 R3 一致）。
+constexpr double STOP_DOUBLE_SUPPORT_EPS = 0.105;
+constexpr double STOP_LEFT_LAND_PHASE = 0.0265;
+constexpr double STOP_RIGHT_LAND_PHASE = 0.5274;
 
 Vector2 heading(double p_yaw) {
 	return Vector2(std::sin(p_yaw), std::cos(p_yaw));
@@ -215,11 +219,126 @@ bool GigantGiantSimulation::request_tier_step(int64_t p_direction, double p_dura
 }
 
 void GigantGiantSimulation::set_action(Action p_action) {
+	clear_stop();
 	action = p_action;
 	if (p_action == SITTING) {
 		seat_committed = false;
 	}
 	action_elapsed = 0.0;
+}
+
+void GigantGiantSimulation::clear_stop() {
+	stop_phase = STOP_NONE;
+	stop_elapsed = 0.0;
+	stop_duration = 0.0;
+	stop_swing_start_phase = 0.0;
+	stop_swing_target_phase = 0.0;
+	stop_carry_distance = 0.0;
+	stop_carry_traveled = 0.0;
+	stop_entry_speed = 0.0;
+	was_moving = false;
+}
+
+void GigantGiantSimulation::begin_stop_from_walk() {
+	was_moving = false;
+	const double p = gait_phase;
+	if (p >= 0.01 && p <= STOP_DOUBLE_SUPPORT_EPS) {
+		begin_stop_settle(0);
+		return;
+	}
+	if (p >= 0.51 && p <= 0.50 + STOP_DOUBLE_SUPPORT_EPS) {
+		begin_stop_settle(1);
+		return;
+	}
+	if (p > STOP_DOUBLE_SUPPORT_EPS && p < 0.51) {
+		stop_lead_foot = 1;
+		stop_swing_start_phase = p;
+		stop_swing_target_phase = STOP_RIGHT_LAND_PHASE;
+	} else {
+		stop_lead_foot = 0;
+		stop_swing_start_phase = (p >= 0.50) ? p : (p + 1.0);
+		stop_swing_target_phase = 1.0 + STOP_LEFT_LAND_PHASE;
+	}
+	const SizeProfile profile = profile_for(tier);
+	const double cycle_rate = profile.speed / std::max(2.0 * profile.stride, 0.001);
+	const double rem_phase = std::max(stop_swing_target_phase - stop_swing_start_phase, 0.01);
+	const double max_swing = std::max(1.25, gba_cycle_seconds(profile.height) * 0.65);
+	stop_duration = std::clamp(rem_phase / std::max(cycle_rate * 0.88, 0.001), 0.05, max_swing);
+	stop_elapsed = 0.0;
+	stop_phase = STOP_SWING;
+}
+
+void GigantGiantSimulation::begin_stop_settle(int p_lead_foot) {
+	const SizeProfile profile = profile_for(tier);
+	const double offset = (p_lead_foot == 0) ? 0.0 : 0.5;
+	double local_p = std::fmod(gait_phase + offset, 1.0);
+	if (local_p < 0.0) {
+		local_p += 1.0;
+	}
+	stop_carry_distance = std::max(0.0, (0.30 - local_p) * 2.0 * profile.stride);
+	if (stop_carry_distance < 0.01) {
+		clear_stop();
+		return;
+	}
+	const double ref_speed = std::max(stop_entry_speed, profile.speed * 0.65);
+	const double ideal_dur = (HALF_TURN * 0.5) * stop_carry_distance / std::max(ref_speed, 1.0);
+	const double max_dur = std::max(1.35, (profile.stride / std::max(profile.speed, 0.001)) * 1.15);
+	stop_duration = std::clamp(std::max(0.78, ideal_dur), 0.45, max_dur);
+	stop_phase = STOP_SETTLE;
+	stop_lead_foot = p_lead_foot;
+	stop_elapsed = 0.0;
+	stop_carry_traveled = 0.0;
+}
+
+void GigantGiantSimulation::advance_controlled_stop(double p_delta, bool p_locked) {
+	const SizeProfile profile = profile_for(tier);
+	const Vector2 facing = heading(yaw);
+	if (stop_phase == STOP_SWING) {
+		auto curve = [](double u) {
+			return std::clamp(u + 0.12 * u * (1.0 - u), 0.0, 1.0);
+		};
+		const double prev_u = std::clamp(stop_elapsed / std::max(stop_duration, 0.001), 0.0, 1.0);
+		stop_elapsed += p_delta;
+		const double next_u = std::clamp(stop_elapsed / std::max(stop_duration, 0.001), 0.0, 1.0);
+		const double prev_p = stop_swing_start_phase + (stop_swing_target_phase - stop_swing_start_phase) * curve(prev_u);
+		const double next_p = stop_swing_start_phase + (stop_swing_target_phase - stop_swing_start_phase) * curve(next_u);
+		const double delta_dist = std::max(0.0, next_p - prev_p) * 2.0 * profile.stride;
+		if (delta_dist > 0.0) {
+			if (blocked_heading.dot(facing) > 0.62 || !traversable(facing * delta_dist)) {
+				clear_stop();
+				progress_contacts(0.0, p_locked);
+				return;
+			}
+			giant.x += facing.x * delta_dist;
+			giant.z += facing.y * delta_dist;
+			gigant::grid::normalize(giant.chunk_x, giant.chunk_z, giant.x, giant.z);
+			giant.y = height->sample_world_base(world_x(giant), world_z(giant));
+			progress_contacts(delta_dist, p_locked);
+		} else {
+			progress_contacts(0.0, p_locked);
+		}
+		if (next_u >= 1.0) {
+			gait_phase = stop_swing_target_phase - std::floor(stop_swing_target_phase);
+			stop_entry_speed = std::max(profile.speed * 0.88, 1.0);
+			begin_stop_settle(stop_lead_foot);
+		}
+	} else if (stop_phase == STOP_SETTLE) {
+		stop_elapsed += p_delta;
+		const double u1 = std::clamp(stop_elapsed / std::max(stop_duration, 0.001), 0.0, 1.0);
+		const double target_traveled = stop_carry_distance * std::sin(u1 * HALF_TURN * 0.5);
+		const double delta_dist = std::max(0.0, target_traveled - stop_carry_traveled);
+		if (delta_dist > 0.0 && blocked_heading.dot(facing) <= 0.62 && traversable(facing * delta_dist)) {
+			giant.x += facing.x * delta_dist;
+			giant.z += facing.y * delta_dist;
+			gigant::grid::normalize(giant.chunk_x, giant.chunk_z, giant.x, giant.z);
+			giant.y = height->sample_world_base(world_x(giant), world_z(giant));
+			stop_carry_traveled += delta_dist;
+		}
+		progress_contacts(0.0, p_locked);
+		if (u1 >= 1.0) {
+			clear_stop();
+		}
+	}
 }
 
 bool GigantGiantSimulation::request_sit_toggle() {
@@ -429,16 +548,36 @@ void GigantGiantSimulation::simulate_controlled(double p_delta, const Vector2 &p
 	if (action == RISING && action_elapsed >= RISE_SECONDS) {
 		set_action(WALKING);
 	}
-	if (action != WALKING || p_move.is_zero_approx()) {
+	if (action != WALKING) {
+		was_moving = false;
 		progress_contacts(0.0, !can_attack());
 		return;
+	}
+	if (p_move.is_zero_approx()) {
+		if (stop_phase == STOP_NONE && was_moving) {
+			begin_stop_from_walk();
+		}
+		if (stop_phase != STOP_NONE) {
+			advance_controlled_stop(p_delta, !can_attack());
+		} else {
+			progress_contacts(0.0, !can_attack());
+		}
+		return;
+	}
+	if (stop_phase != STOP_NONE) {
+		clear_stop();
 	}
 	const double turn = std::remainder(yaw_of(p_move) - yaw, 2.0 * HALF_TURN);
 	yaw = std::remainder(yaw + std::clamp(turn, -TURN_RATE * p_delta, TURN_RATE * p_delta), 2.0 * HALF_TURN);
 	const Vector2 facing = heading(yaw);
 	const double alignment = std::max(double(facing.dot(p_move)), 0.0);
 	const double speed = gba_walk_speed_mps(profile_for(tier).height, GBA_GIANT_WALK);
-	advance_walk(p_delta, facing, speed * alignment, !can_attack(), false);
+	if (advance_walk(p_delta, facing, speed * alignment, !can_attack(), false)) {
+		was_moving = true;
+		stop_entry_speed = speed * alignment;
+	} else {
+		was_moving = false;
+	}
 }
 
 bool GigantGiantSimulation::advance_walk(double p_seconds, const Vector2 &p_facing, double p_speed,
@@ -482,7 +621,7 @@ void GigantGiantSimulation::report_contact(int64_t p_kind, int64_t p_cx, int64_t
 			!p_offset.is_finite() || !std::isfinite(p_yaw)) {
 		return;
 	}
-	if (p_kind == gigant::SIT_DOWN ? action != SITTING : action != WALKING || !moving) {
+	if (p_kind == gigant::SIT_DOWN ? action != SITTING : action != WALKING || (!moving && stop_phase == STOP_NONE)) {
 		return;
 	}
 	submit_contact(p_kind, position_from(p_cx, p_cz, p_offset), p_yaw);
@@ -615,6 +754,7 @@ Dictionary GigantGiantSimulation::advance_step(double p_delta, const Vector2 *p_
 	event["revision"] = ++collision_revision;
 	event["from_tier"] = tier;
 	tier = target_tier;
+	clear_stop();
 	event["to_tier"] = tier;
 	event["collision_profile"] = get_profile(tier);
 	route = NO_ROUTE;
@@ -677,6 +817,12 @@ Dictionary GigantGiantSimulation::get_state() const {
 	data["simulation_ticks"] = ticks;
 	data["action"] = action;
 	data["moving"] = moving;
+	data["stop_phase"] = int(stop_phase);
+	data["stop_lead_foot"] = stop_lead_foot;
+	data["stop_progress"] = (stop_phase == STOP_NONE || stop_duration <= 1e-6) ? 0.0 :
+			std::clamp(stop_elapsed / stop_duration, 0.0, 1.0);
+	data["stop_carry_distance_m"] = stop_carry_distance;
+	data["stop_duration_s"] = stop_duration;
 	data["action_progress"] = action == WALKING ? 0.0 :
 			std::min(action_elapsed / (action == SITTING ? SIT_SECONDS : RISE_SECONDS), 1.0);
 	data["route"] = route;
@@ -718,6 +864,9 @@ void GigantGiantSimulation::_bind_methods() {
 	BIND_ENUM_CONSTANT(WALKING);
 	BIND_ENUM_CONSTANT(SITTING);
 	BIND_ENUM_CONSTANT(RISING);
+	BIND_ENUM_CONSTANT(STOP_NONE);
+	BIND_ENUM_CONSTANT(STOP_SWING);
+	BIND_ENUM_CONSTANT(STOP_SETTLE);
 	BIND_ENUM_CONSTANT(NO_ROUTE);
 	BIND_ENUM_CONSTANT(OPEN_GROUND);
 	BIND_ENUM_CONSTANT(SETTLEMENT);

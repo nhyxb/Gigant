@@ -120,7 +120,7 @@ GigantTerrainHeight::CityAnchor GigantTerrainHeight::sample_city_anchor(
 	_ensure_noise();
 
 	uint64_t h = th_domain(TH_LBL_ANCHOR);
-	h = th_mix64(h, uint64_t(City::CITY_ALGORITHM_VERSION));
+	h = th_mix64(h, uint64_t(City::LEGACY_CITY_ALGORITHM_VERSION));
 	h = th_mix64(h, uint64_t(p_seed));
 	h = th_mix64(h, uint64_t(p_l1_x));
 	h = th_mix64(h, uint64_t(p_l1_z));
@@ -167,7 +167,7 @@ bool GigantTerrainHeight::_is_city_site(double p_wx, double p_wz, double p_roll)
 	return true;
 }
 
-double GigantTerrainHeight::_eval_city_weight(double p_wx, double p_wz) const {
+const GigantTerrainHeight::CityAnchor &GigantTerrainHeight::_cached_city_anchor(double p_wx, double p_wz) const {
 	using City = GigantCityGenerator;
 	const int64_t l1_x = int64_t(std::floor(p_wx / double(City::L1_CELL_M)));
 	const int64_t l1_z = int64_t(std::floor(p_wz / double(City::L1_CELL_M)));
@@ -192,7 +192,12 @@ double GigantTerrainHeight::_eval_city_weight(double p_wx, double p_wz) const {
 		slot.anchor = sample_city_anchor(seed, l1_x, l1_z);
 	}
 
-	const auto &anchor = slot.anchor;
+	return slot.anchor;
+}
+
+double GigantTerrainHeight::_eval_city_weight(double p_wx, double p_wz) const {
+	using City = GigantCityGenerator;
+	const auto &anchor = _cached_city_anchor(p_wx, p_wz);
 	if (anchor.radius <= 0.0) {
 		return 0.0;
 	}
@@ -200,6 +205,26 @@ double GigantTerrainHeight::_eval_city_weight(double p_wx, double p_wz) const {
 	const double dz = p_wz - anchor.az;
 	const double dist = std::sqrt(dx * dx + dz * dz);
 	return th_smooth01((City::CITY_GRADING_EDGE - dist / anchor.radius) / 0.35);
+}
+
+bool GigantTerrainHeight::load_city_layout(const String &p_records, const String &p_surface) {
+	if (city_layout) {
+		return false;
+	}
+	auto layout = std::make_unique<gigant::CityLayout>();
+	if (!layout->load(p_records, p_surface)) {
+		return false;
+	}
+	city_layout = std::move(layout);
+	return true;
+}
+
+double GigantTerrainHeight::_authored_weight(const CityAnchor &p_anchor, double p_wx, double p_wz) const {
+	if (p_anchor.radius <= 0.0) {
+		return 0.0;
+	}
+	const double edge = gigant::CityLayout::edge_distance(p_wx - p_anchor.ax, p_wz - p_anchor.az, p_anchor.radius);
+	return th_smooth01((112.0 - edge) / 112.0);
 }
 
 void GigantTerrainHeight::_eval_base_layers(double p_wx, double p_wz,
@@ -223,7 +248,23 @@ void GigantTerrainHeight::_eval_base_layers(double p_wx, double p_wz,
 	r_ridge = _eval_ridge(p_wx, p_wz);
 
 	// ---- 5) 城市聚落缓坡台地整地：压低城内微起伏并用 128 m 街区中心平滑台地 ----
-	const double city_w = _eval_city_weight(p_wx, p_wz);
+	double authored_w = 0.0;
+	double authored_channel = 0.0;
+	if (city_layout) {
+		const auto &anchor = _cached_city_anchor(p_wx, p_wz);
+		authored_w = _authored_weight(anchor, p_wx, p_wz);
+		if (authored_w > 0.0) {
+			r_base *= 1.0 - 0.96 * authored_w;
+			const double gradation = 3.5 + 0.65 * _sample_layer(p_wx, p_wz, HILLS_WAVELENGTH * 2.0);
+			r_hills += authored_w * (gradation - r_hills);
+			const double anchor_ridge = _eval_ridge(anchor.ax, anchor.az);
+			r_ridge += authored_w * 0.78 * (anchor_ridge - r_ridge);
+			if (p_shape_river) {
+				authored_channel = -2.8 * city_layout->water(p_wx - anchor.ax, p_wz - anchor.az);
+			}
+		}
+	}
+	const double city_w = city_layout ? 0.0 : _eval_city_weight(p_wx, p_wz);
 	if (city_w > 0.0) {
 		r_base *= (1.0 - 0.85 * city_w);
 
@@ -273,7 +314,8 @@ void GigantTerrainHeight::_eval_base_layers(double p_wx, double p_wz,
 	const double final_local = carved_local + cw * (water_bed_local - carved_local);
 
 	// 将局部河道整平形变合入 hills 差值，保持 sample_world_base == base + hills + river + ridge 精确闭合。
-	r_hills = final_local - r_base - r_river;
+	r_river = (1.0 - authored_w) * r_river + authored_w * authored_channel;
+	r_hills = (1.0 - authored_w) * final_local + authored_w * (local_land + authored_channel) - r_base - r_river;
 }
 
 double GigantTerrainHeight::_crater_delta(const Crater &p_c, double p_wx, double p_wz) const {
@@ -318,6 +360,12 @@ float GigantTerrainHeight::sample_world_before_river(double p_wx, double p_wz) c
 }
 
 bool GigantTerrainHeight::is_river_bed_or_bank(double p_wx, double p_wz) const {
+	if (city_layout) {
+		const auto &anchor = _cached_city_anchor(p_wx, p_wz);
+		if (_authored_weight(anchor, p_wx, p_wz) > 0.5) {
+			return city_layout->water(p_wx - anchor.ax, p_wz - anchor.az) > 0.12;
+		}
+	}
 	_ensure_noise();
 	return std::abs(_sample_layer(p_wx, p_wz, RIVER_WAVELENGTH)) < RIVER_BANK_HALF_BAND;
 }
@@ -328,7 +376,15 @@ float GigantTerrainHeight::sample_world_river(double p_wx, double p_wz) const {
 	const double band = (RIVER_HALF_BAND - std::abs(n512)) / RIVER_HALF_BAND;
 	const double wc = band < 0.0 ? 0.0 : (band > 1.0 ? 1.0 : band);
 	const double wsm = wc * wc * (3.0 - 2.0 * wc);
-	return (float)(-RIVER_DEPTH * wsm);
+	const double natural = -RIVER_DEPTH * wsm;
+	if (city_layout) {
+		const auto &anchor = _cached_city_anchor(p_wx, p_wz);
+		const double weight = _authored_weight(anchor, p_wx, p_wz);
+		if (weight > 0.0) {
+			return float(natural * (1.0 - weight) - weight * 2.8 * city_layout->water(p_wx - anchor.ax, p_wz - anchor.az));
+		}
+	}
+	return float(natural);
 }
 
 float GigantTerrainHeight::sample_world(double p_wx, double p_wz) const {
@@ -376,7 +432,7 @@ Dictionary GigantTerrainHeight::sample_layers_global(int64_t p_chunk_x, int64_t 
 	out["ridge"] = ridge;
 	out["crater"] = crater;
 	out["total"] = base + hills + river + ridge + crater;
-	out["terrain_height_version"] = TERRAIN_HEIGHT_VERSION;
+	out["terrain_height_version"] = city_layout ? TERRAIN_HEIGHT_VERSION : 3;
 	return out;
 }
 
@@ -427,6 +483,7 @@ PackedFloat32Array GigantTerrainHeight::bake_chunk_heightfield(int64_t p_chunk_x
 }
 
 void GigantTerrainHeight::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("load_city_layout", "records", "surface"), &GigantTerrainHeight::load_city_layout);
 	ClassDB::bind_method(D_METHOD("set_world_seed", "seed"), &GigantTerrainHeight::set_world_seed);
 	ClassDB::bind_method(D_METHOD("get_world_seed"), &GigantTerrainHeight::get_world_seed);
 	ClassDB::bind_static_method("GigantTerrainHeight", D_METHOD("get_version"), &GigantTerrainHeight::get_version);

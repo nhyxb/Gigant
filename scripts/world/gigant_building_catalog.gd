@@ -49,6 +49,11 @@ const MOBILE_HEAVY_IDS := [
 ]
 
 const KENNEY_ROOT := "res://assets/models/kenney_city"
+const KENNEY_SHADOW_END_M := 52.0
+const KENNEY_SHADOW_START_M := 28.0
+const AUTHORED_MODEL_BASE := 1000
+const AUTHORED_FOUNDATION := 0.28
+const AUTHORED_ROOF := preload("res://assets/shaders/gigant_city_roof_palette.gdshader")
 const KENNEY_FOUNDATION_UV := {
 	"commercial": Vector2(0.4443359375, 0.7568359375),
 	"industrial": Vector2(0.0693359375, 0.7568359375),
@@ -257,7 +262,9 @@ static func load_and_register(
 		force_whitebox: bool = false,
 		is_mobile: bool = false,
 		lightweight_lod2: bool = false,
-		prefer_kenney: bool = false) -> Dictionary:
+		prefer_kenney: bool = false,
+		authored_city: bool = false,
+		authored_s0_radius: float = 0.0) -> Dictionary:
 	assert(renderer != null, "GigantBuildingCatalog: renderer must not be null")
 	renderer.set_foundation_depth_m(FOUNDATION_DEPTH_M)
 
@@ -289,9 +296,12 @@ static func load_and_register(
 	if prefer_kenney and not force_whitebox:
 		# Reserve part of the frame for terrain, characters, proxies, and effects.
 		if is_mobile:
-			renderer.configure_kenney_lod(52.0, 400.0, 155000, 2)
+			renderer.configure_kenney_lod(KENNEY_SHADOW_END_M, 400.0, 92000 if authored_city else 155000, 2)
 		else:
-			renderer.configure_kenney_lod(52.0, 850.0, 1000000, 4)
+			renderer.configure_kenney_lod(KENNEY_SHADOW_END_M, 850.0, 850000 if authored_city else 1000000, 4)
+		if authored_city:
+			renderer.configure_authored_full_models(72.0 if is_mobile else 120.0,
+					36.0 if is_mobile else 88.0, authored_s0_radius)
 		for kit: String in KENNEY_FOUNDATION_UV:
 			var texture := _load_texture(KENNEY_ROOT.path_join(kit).path_join("Textures/colormap.png"))
 			if texture == null:
@@ -427,12 +437,22 @@ static func load_and_register(
 		loaded_ids.append(bid)
 
 	# 共享远景与桥梁占位池（零外部依赖，单材质低面数）。
-	var s0_far_mesh := _build_s0_far_unit_mesh()
+	var authored_shadow_materials: Array[ShaderMaterial] = []
+	var authored_count := _register_authored_models(renderer, kenney_materials, shared_whitebox_mat,
+			2048 if is_mobile else 4096, authored_shadow_materials) if authored_city else 0
+	var view_sides := (1 if is_mobile else 2) if authored_city else 0
+	var s0_far_mesh := _build_s0_far_unit_mesh(not authored_city, view_sides)
 	var s0_far_mat := ShaderMaterial.new()
 	s0_far_mat.shader = preload("res://assets/shaders/gigant_building_far.gdshader")
-	var s1_proxy_mesh := _build_s1_proxy_unit_mesh()
+	s0_far_mat.set_shader_parameter("u_authored_facade", authored_city)
+	s0_far_mat.set_shader_parameter("u_crossfade_lod", authored_city)
+	s0_far_mat.set_shader_parameter("u_view_proxy", view_sides)
+	var s1_proxy_mesh := s0_far_mesh if authored_city else _build_s1_proxy_unit_mesh()
 	var s1_proxy_mat := ShaderMaterial.new()
-	s1_proxy_mat.shader = preload("res://assets/shaders/gigant_city_proxy.gdshader")
+	s1_proxy_mat.shader = s0_far_mat.shader if authored_city else preload("res://assets/shaders/gigant_city_proxy.gdshader")
+	if authored_city:
+		s1_proxy_mat.set_shader_parameter("u_authored_facade", true)
+		s1_proxy_mat.set_shader_parameter("u_view_proxy", view_sides)
 	var bridge_mesh := _build_bridge_mesh()
 	var bridge_mat := StandardMaterial3D.new()
 	bridge_mat.vertex_color_use_as_albedo = true
@@ -441,8 +461,8 @@ static func load_and_register(
 	bridge_mat.roughness = 0.88
 	bridge_mat.metallic = 0.0
 
-	var s0_far_cap := 8192 if is_mobile else 24576
-	var s1_proxy_cap := 4096 if is_mobile else 16384
+	var s0_far_cap := (16384 if is_mobile else 32768) if authored_city else (8192 if is_mobile else 24576)
+	var s1_proxy_cap := (180224 if is_mobile else 393216) if authored_city else (4096 if is_mobile else 16384)
 	renderer.setup_shared_pools(
 			s0_far_mesh, s0_far_mat, s0_far_cap,
 			s1_proxy_mesh, s1_proxy_mat, s1_proxy_cap,
@@ -458,6 +478,8 @@ static func load_and_register(
 		"mode": "kenney" if not kenney_ids.is_empty() else ("external" if use_external else "whitebox"),
 		"kenney_ids": kenney_ids,
 		"archetype_count": BUILDING_SPECS.size(),
+		"authored_archetype_count": authored_count,
+		"authored_shadow_materials": authored_shadow_materials,
 		"loaded_ids": loaded_ids,
 		"skipped_modules_verified": true,
 		"shared_material_count": (2 if use_external else 1) + kenney_materials.size(),
@@ -472,6 +494,83 @@ static func load_and_register(
 		"foundation_depth_m": FOUNDATION_DEPTH_M,
 		"aabb_samples": aabb_samples,
 	}
+
+
+static func _register_authored_models(renderer: GigantCityRenderer, kit_materials: Dictionary,
+		whitebox: Material, capacity: int, shadow_materials: Array[ShaderMaterial]) -> int:
+	# GCTY v1 reserves model slots even when no lot uses that model.
+	var paths := {}
+	for suffix: String in "abcdefghijklmnopqrstu":
+		paths[suffix.unicode_at(0) - 97] = "suburban/building-type-" + suffix
+	for suffix: String in "abcdefghiklm":
+		paths[21 + suffix.unicode_at(0) - 97] = "commercial/building-" + suffix
+	paths[46] = "suburban/tree-small"
+	paths[47] = "suburban/tree-large"
+	paths[48] = "industrial/building-l"
+	paths[49] = "industrial/building-r"
+	var roof_materials := {}
+	var mid_materials := {}
+	for kit: String in kit_materials:
+		var material := ShaderMaterial.new()
+		material.shader = AUTHORED_ROOF
+		material.set_shader_parameter("kenney_texture", kit_materials[kit].albedo_texture)
+		roof_materials[kit] = material
+		shadow_materials.append(material)
+		var mid_material := material.duplicate() as ShaderMaterial
+		mid_material.set_shader_parameter("u_mid_lod", true)
+		mid_materials[kit] = mid_material
+
+	var count := 0
+	var fallback := _build_s0_far_unit_mesh()
+	fallback.surface_set_material(0, whitebox)
+	for model: int in paths:
+		var path: String = paths[model]
+		var kit := path.get_slice("/", 0)
+		var is_tree := model in [46, 47]
+		var mesh: ArrayMesh
+		if roof_materials.has(kit):
+			var material: Material = kit_materials[kit] if is_tree else roof_materials[kit]
+			var foundation := 0.0 if is_tree else AUTHORED_FOUNDATION
+			var loaded := _load_and_normalize_glb(KENNEY_ROOT.path_join(path + ".glb"), material, null,
+					Vector3.ONE, KENNEY_FOUNDATION_UV[kit], foundation)
+			mesh = loaded.get("mesh")
+		# Authored models are selected explicitly by the L1 model ID. Zone mask
+		# zero keeps them out of the legacy category lookup.
+		var lod0: ArrayMesh = mesh if mesh != null else fallback
+		var mid := _authored_mid_mesh(mesh, mid_materials.get(kit)) if not is_tree else null
+		if renderer.register_archetype(AUTHORED_MODEL_BASE + model, 0, 1, 48, Vector3.ONE,
+				Color.WHITE, lod0, mesh, mid, capacity):
+			count += 1
+	var deck := _build_s0_far_unit_mesh()
+	var deck_material := ShaderMaterial.new()
+	deck_material.shader = preload("res://assets/shaders/gigant_building_far.gdshader")
+	deck.surface_set_material(0, deck_material)
+	for model in [50, 51]:
+		if renderer.register_archetype(AUTHORED_MODEL_BASE + model, 0, 1, 48, Vector3.ONE,
+				Color.WHITE, deck, deck, null, capacity):
+			count += 1
+	return count
+
+
+static func _authored_mid_mesh(mesh: ArrayMesh, material: ShaderMaterial) -> ArrayMesh:
+	if mesh == null:
+		return null
+	var source := ImporterMesh.from_mesh(mesh)
+	source.generate_lods(25.0, 0.0, [])
+	var chosen := PackedInt32Array()
+	for lod in source.get_surface_lod_count(0):
+		var indices := source.get_surface_lod_indices(0, lod)
+		# Reject drastic simplifications that collapse roof and balcony silhouettes.
+		if indices.size() >= 108 and source.get_surface_lod_size(0, lod) <= 0.98:
+			if chosen.is_empty() or indices.size() < chosen.size():
+				chosen = indices
+	var arrays := source.get_surface_arrays(0)
+	if not chosen.is_empty():
+		arrays[Mesh.ARRAY_INDEX] = chosen
+	var mid := ArrayMesh.new()
+	mid.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	mid.surface_set_material(0, material)
+	return mid
 
 
 static func _make_whitebox_material() -> StandardMaterial3D:
@@ -524,10 +623,11 @@ static func _collect_mesh_nodes(node: Node, parent_xf: Transform3D, out: Array) 
 
 static func _load_and_normalize_glb(
 		res_path: String,
-		shared_palette_mat: StandardMaterial3D,
+		shared_palette_mat: Material,
 		shared_glass_mat: StandardMaterial3D,
 		target_size: Vector3 = Vector3.ZERO,
-		foundation_uv: Vector2 = SLATE_PALETTE_UV) -> Dictionary:
+		foundation_uv: Vector2 = SLATE_PALETTE_UV,
+		foundation_depth: float = FOUNDATION_DEPTH_M) -> Dictionary:
 	var root := _instantiate_glb_root(res_path)
 	if root == null:
 		return {}
@@ -614,13 +714,13 @@ static func _load_and_normalize_glb(
 	root.free()
 
 	# 补足 5.0 m 地基基座（重叠原 -0.3 m 基脚并向下延展至 -5.0 m，共享 palette32 材质）。
-	var pw := maxf(1.0, nat_size.x - 0.16)
-	var pd := maxf(1.0, nat_size.z - 0.16)
-	var foundation_top := -0.05 if target_size == Vector3.ZERO else 0.0
-	_append_uv_box(op,
-			Vector3(0.0, (foundation_top - FOUNDATION_DEPTH_M) * 0.5, 0.0),
-			Vector3(pw, FOUNDATION_DEPTH_M + foundation_top, pd),
-			foundation_uv)
+	if foundation_depth > 0.0:
+		var inset := 0.02 if foundation_depth < 1.0 else 0.16
+		var pw := maxf(0.1, nat_size.x - inset)
+		var pd := maxf(0.1, nat_size.z - inset)
+		var foundation_top := -0.05 if target_size == Vector3.ZERO else 0.0
+		_append_uv_box(op, Vector3(0.0, (foundation_top - foundation_depth) * 0.5, 0.0),
+				Vector3(pw, foundation_depth + foundation_top, pd), foundation_uv)
 
 	var out_mesh := ArrayMesh.new()
 	if not op.verts.is_empty():
@@ -629,6 +729,12 @@ static func _load_and_normalize_glb(
 		arrays[Mesh.ARRAY_VERTEX] = op.verts
 		arrays[Mesh.ARRAY_NORMAL] = op.norms
 		arrays[Mesh.ARRAY_TEX_UV] = op.uvs
+		if shared_palette_mat is ShaderMaterial:
+			var heights := PackedVector2Array()
+			heights.resize(op.verts.size())
+			for i in op.verts.size():
+				heights[i] = Vector2(op.verts[i].y / nat_size.y, 0.0)
+			arrays[Mesh.ARRAY_TEX_UV2] = heights
 		arrays[Mesh.ARRAY_INDEX] = op.idx
 		out_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 		out_mesh.surface_set_material(0, shared_palette_mat)
@@ -929,10 +1035,9 @@ static func _append_uv_gable(buf: MeshBuf, center: Vector3, size: Vector3,
 	buf.idx.append(bgb); buf.idx.append(bgb + 2); buf.idx.append(bgb + 1)
 
 
-static func _build_s0_far_unit_mesh() -> ArrayMesh:
+static func _build_s0_far_unit_mesh(include_bottom := true, view_sides := 0) -> ArrayMesh:
 	var buf := MeshBuf.new()
-	# The foundation and dark roof are shaded on the same six faces.
-	_append_proxy_box(buf, Vector3(0.0, 0.35, 0.0), Vector3(1.0, 1.30, 1.0), Color.WHITE)
+	_append_proxy_box(buf, Vector3(0.0, 0.35, 0.0), Vector3(1.0, 1.30, 1.0), Color.WHITE, include_bottom, view_sides)
 
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
@@ -1215,12 +1320,17 @@ static func _append_col_ramp_xside_guard(buf: MeshBuf, cx: float, hx: float, sig
 		_append_col_quad(buf, Vector3(x1, ybo, z_b), Vector3(x0, ybo, z_b), Vector3(x0, yto, z_b), Vector3(x1, yto, z_b), col)
 
 
-static func _append_proxy_box(buf: MeshBuf, center: Vector3, size: Vector3, col: Color) -> void:
-	_append_shaded_box(buf, center, size, col, 0.72, 0.90, 0.94, 0.65)
+static func _append_proxy_box(buf: MeshBuf, center: Vector3, size: Vector3, col: Color,
+		include_bottom := true, view_sides := 0) -> void:
+	if view_sides > 0:
+		_append_shaded_box(buf, center, size, col, 1.0, 1.0, 1.0, 1.0, include_bottom, view_sides)
+	else:
+		_append_shaded_box(buf, center, size, col, 0.72, 0.90, 0.94, 0.65, include_bottom)
 
 
 static func _append_shaded_box(buf: MeshBuf, center: Vector3, size: Vector3, col: Color,
-		top_shade: float, x_shade: float, z_shade: float, bot_shade: float) -> void:
+		top_shade: float, x_shade: float, z_shade: float, bot_shade: float, include_bottom := true,
+		view_sides := 0) -> void:
 	var hx := size.x * 0.5
 	var hy := size.y * 0.5
 	var hz := size.z * 0.5
@@ -1232,6 +1342,12 @@ static func _append_shaded_box(buf: MeshBuf, center: Vector3, size: Vector3, col
 		[Vector3(-hx, hy, hz), Vector3(hx, hy, hz), Vector3(hx, hy, -hz), Vector3(-hx, hy, -hz), Vector3(0, 1, 0)],
 		[Vector3(-hx, -hy, -hz), Vector3(hx, -hy, -hz), Vector3(hx, -hy, hz), Vector3(-hx, -hy, hz), Vector3(0, -1, 0)],
 	]
+	if view_sides == 1:
+		faces = [faces[0], faces[4]]
+	elif view_sides == 2:
+		faces = [faces[0], faces[2], faces[4]]
+	elif not include_bottom:
+		faces.pop_back()
 	for f in faces:
 		var base_v := buf.verts.size()
 		var n: Vector3 = f[4]

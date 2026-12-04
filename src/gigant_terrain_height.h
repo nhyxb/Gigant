@@ -10,8 +10,10 @@
 #include <godot_cpp/variant/vector3.hpp>
 
 #include "gigant_noise.h"
+#include "gigant_city_layout.h"
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace godot {
@@ -41,7 +43,7 @@ class GigantTerrainHeight : public RefCounted {
 
 public:
 	/// 高度函数版本号（ADR-15 §6.4）：任何层参数/形态/常数变更必须递增，旧版本语义永不原地修改。
-	static constexpr int64_t TERRAIN_HEIGHT_VERSION = 3;
+	static constexpr int64_t TERRAIN_HEIGHT_VERSION = 4;
 
 	GigantTerrainHeight();
 	~GigantTerrainHeight() override;
@@ -68,6 +70,8 @@ public:
 	void set_world_seed(int64_t p_seed);
 	int64_t get_world_seed() const;
 	static int64_t get_version();
+	bool load_city_layout(const String &p_records, const String &p_surface);
+	const gigant::CityLayout *get_city_layout() const { return city_layout.get(); }
 
 	/// 全局采样（ADR-08 标准形 (chunk, offset)；含陨坑差分 = 渲染层真值）。
 	float sample_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset) const;
@@ -135,7 +139,10 @@ private:
 	double _eval_ridge(double p_wx, double p_wz) const;
 	double _eval_ungraded_height(double p_wx, double p_wz) const;
 	bool _is_city_site(double p_wx, double p_wz, double p_roll) const;
+	const CityAnchor &_cached_city_anchor(double p_wx, double p_wz) const;
 	double _eval_city_weight(double p_wx, double p_wz) const;
+	double _authored_weight(const CityAnchor &p_anchor, double p_wx, double p_wz) const;
+	std::unique_ptr<gigant::CityLayout> city_layout;
 
 	/// 各层贡献（不含陨坑）。
 	void _eval_base_layers(double p_wx, double p_wz,

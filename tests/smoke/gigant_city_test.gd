@@ -129,12 +129,13 @@ func _run_direct_tests() -> void:
 
 
 func _check_version_contract() -> void:
-	_expect(GigantCityGenerator.get_city_algorithm_version() == 3, "CITY_ALGORITHM_VERSION == 3（ADR-16）")
-	_expect(GigantCityGenerator.get_building_id_version() == 1, "BUILDING_ID_VERSION == 1（ADR-16 §3）")
+	_expect(GigantCityGenerator.get_city_algorithm_version() == 4, "最新 CITY_ALGORITHM_VERSION == 4（ADR-23）")
+	_expect(GigantCityGenerator.get_building_id_version() == 2, "最新 BUILDING_ID_VERSION == 2（ADR-23）")
 	_expect(GigantCityGenerator.get_l1_cell_m() == 12288, "L1 格 12288 m ∈10–50 km（ADR-16）")
 	_expect(GigantCityGenerator.get_block_size_m() == 128, "街区 128 m ∈64–256 m（ADR-16 §2）")
 	_expect(GigantCityGenerator.get_surface_cells_per_side() == 16, "地表控制 16×16 @4 m（ADR-16 §9）")
 	var stats := _gen_a.get_stats()
+	_expect(stats.city_algorithm_version == 3 and stats.building_id_version == 1, "旧布局固定在版本 3 与 ID 域 1")
 	_expect(abs(float(stats["anchor_max_grade"]) - 0.15) < 1e-9
 			and abs(float(stats["block_max_grade"]) - 0.25) < 1e-9
 			and abs(float(stats["block_river_reject_m"]) + 0.8) < 1e-9,

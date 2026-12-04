@@ -66,8 +66,26 @@ MacroStamp encode_stamp(const ContactEvent &event) {
 
 bool building_overlaps(const ContactOutline &shape, WorldPoint center,
 		const GigantCityGenerator::Building &building) {
-	return shape.intersects_box({building.x - center.x, building.z - center.z},
-			building.width * 0.5, building.depth * 0.5);
+	const ContactOutline::Point relative{building.x - center.x, building.z - center.z};
+	if (building.heading_deg == 0.0) {
+		return shape.intersects_box(relative, building.width * 0.5, building.depth * 0.5);
+	}
+	const double angle = building.heading_deg * (3.14159265358979323846 / 180.0);
+	const double c = std::cos(angle);
+	const double s = std::sin(angle);
+	const auto local = [&](ContactOutline::Point p) {
+		return ContactOutline::Point{p.x * c - p.z * s, p.z * c + p.x * s};
+	};
+	ContactOutline rotated = shape;
+	rotated.left = rotated.right = rotated.top = rotated.bottom = 0.0;
+	for (auto &point : rotated.vertices) {
+		point = local(point);
+		rotated.left = std::min(rotated.left, point.x);
+		rotated.right = std::max(rotated.right, point.x);
+		rotated.top = std::min(rotated.top, point.z);
+		rotated.bottom = std::max(rotated.bottom, point.z);
+	}
+	return rotated.intersects_box(local(relative), building.width * 0.5, building.depth * 0.5);
 }
 
 } // namespace
@@ -93,7 +111,7 @@ WorldCore::Impact WorldCore::settle(const ContactEvent &event, const GigantCityG
 	const double reach_z = std::hypot(a * s, b * c);
 	const double depth = contact_depth(event.height, event.kind == SIT_DOWN);
 	GigantCityGenerator::BuildingQuery building_buckets(city);
-	visit_chunks(event.center, shape, MAX_BUILDING_HALF, [&](ChunkCoord key) {
+	visit_chunks(event.center, shape, city.uses_city_layout() ? CityLayout::MAX_BUILDING_REACH : MAX_BUILDING_HALF, [&](ChunkCoord key) {
 		MemoryDeltaStore::ChunkChange change;
 		change.key = key;
 		const auto *snapshot = store.find(key);

@@ -1,5 +1,6 @@
 shader_type spatial;
 #include "res://assets/shaders/gigant_sky_color.gdshaderinc"
+#include "res://assets/shaders/gigant_city_surface_transition.gdshaderinc"
 // Heights and the ground mask use the same world-cell torus. The ground
 // mask is reconstructed after seam morphing; Vulkan linear repeat handles
 // interpolation between physical slots 128 and 0 on both renderers.
@@ -7,6 +8,11 @@ shader_type spatial;
 render_mode cull_back, diffuse_lambert, specular_disabled;
 
 uniform sampler2D u_height : filter_nearest, repeat_disable; // R32F 129x129 toroidal 存储
+uniform bool u_authored_city_surface = false;
+uniform sampler2D u_city_color_atlas : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform vec4 u_city_atlas_sites[9];
+uniform int u_city_site_count = 0;
+uniform float u_city_color_blend = 0.0;
 uniform sampler2D u_surface_mask : filter_linear, repeat_enable; // RGBA8 129x129 (R:路网 G:城市硬化 B:河谷浅滩 A:0-0.45 区域废墟暗斑 / 0.55-1.0 翻土)
 uniform sampler2D u_relief : filter_nearest, repeat_disable; // R32F 129x129 丘陵与山脊的起伏量（与高度同址）
 uniform float u_relief_scale = 1.0; // 观察高度越高，几何起伏越小；破坏深度不参与
@@ -144,6 +150,57 @@ void vertex() {
 	v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 }
 
+// 4) 16x16 @4m 路网（R 通道 * u_layer3_control.x）：深槽桥面交点保持河水穿行桥下
+// Each ring shades roads with its own u_spacing (adjacent levels are exactly x2),
+// so the seam needs both rings' results, not a blend of the two coverage masks.
+// Returns rgb = road colour, a = road coverage weight.
+vec4 road_shading(float coverage_r, float spacing, float sea, float river_raw, float atlas_weight) {
+	float road_raw = coverage_r * u_layer3_control.x * (1.0 - sea);
+	road_raw *= (1.0 - smoothstep(0.34, 0.56, river_raw));
+	float curb_w = smoothstep(0.10, 0.42, road_raw);
+	float asphalt_w = smoothstep(0.42, 0.78, road_raw);
+	float regional = max(u_macro_blend, max(atlas_weight, smoothstep(8.0, 40.0, spacing)));
+	vec3 regional_road = u_authored_city_surface ? vec3(0.12, 0.14, 0.15) : vec3(0.385, 0.378, 0.352);
+	vec3 road_col = mix(mix(u_urban_albedo * 0.65, u_layer3_albedo, asphalt_w), regional_road, regional);
+	float regional_coverage = min(road_raw * 0.76, 0.55);
+	if (u_authored_city_surface) {
+		regional_coverage = max(regional_coverage, smoothstep(0.28, 0.68, road_raw) * 0.82);
+	}
+	return vec4(road_col, mix(curb_w, regional_coverage, regional));
+}
+
+vec4 city_color_detail(vec2 position, float camera_distance, float regional_blend) {
+	const vec2 half_period = vec2(2286.0, 1221.0);
+	float weight = 0.0;
+	vec2 atlas_uv = vec2(0.0);
+	for (int i = 0; i < u_city_site_count; ++i) {
+		vec4 site = u_city_atlas_sites[i];
+		vec2 relative = position - site.xy;
+		vec2 to_edge = abs(relative) - half_period;
+		float edge = min(max(to_edge.x, to_edge.y), length(relative) - site.z);
+		float coverage = 1.0 - smoothstep(-45.0, 105.0, edge);
+		if (coverage > weight) {
+			atlas_uv = relative / (2.0 * half_period) + 0.5;
+			weight = coverage;
+			if (weight >= 0.999) {
+				break;
+			}
+		}
+	}
+	// Gradients come from position, so mip choice is continuous across
+	// tile repeats, branch boundaries, and the clipmap rings.
+	vec2 dx = dFdx(position) / (2.0 * half_period);
+	vec2 dy = dFdy(position) / (2.0 * half_period);
+	vec4 detail = textureGrad(u_city_color_atlas, atlas_uv, dx, dy);
+	float roof_mask = smoothstep(0.48, 0.82, detail.a);
+	float distance_weight = gigant_city_surface_distance(camera_distance);
+	float roof_weight = max(u_city_color_blend, distance_weight);
+	float asphalt = (1.0 - smoothstep(0.04, 0.25, detail.a)) * (1.0 - u_city_color_blend);
+	float ground_weight = mix(0.94, 1.0, asphalt) * (1.0 - roof_mask * (1.0 - roof_weight));
+	vec3 road_color = mix(detail.rgb, vec3(0.105, 0.126, 0.140), asphalt * 0.68);
+	return vec4(road_color, weight * mix(ground_weight, 1.0, u_city_color_blend) * (1.0 - regional_blend));
+}
+
 void fragment() {
 	float horizon = 0.0;
 	if (u_horizon_far > 0.0) {
@@ -162,12 +219,20 @@ void fragment() {
 	}
 	vec3 world_n = normalize(v_normal);
 	vec4 surface = ground_mask(v_grid, u_wrap, u_surface_mask);
+	// Keep both rings' road coverage before the mask blend: the parent ring samples
+	// roads at half the spacing, so its own coverage must shade the seam region.
+	float fine_road = surface.r;
+	float parent_road = fine_road;
+	float road_seam = 0.0;
 	if (u_has_coarser) {
 		vec2 edge = abs(v_grid - 64.0);
 		float seam = smoothstep(54.0, 64.0, max(edge.x, edge.y));
 		if (seam > 0.0) {
 			vec2 parent_grid = v_grid * 0.5 + 32.0 + u_coarser_bias;
-			surface = mix(surface, ground_mask(parent_grid, u_coarser_wrap, u_coarser_surface), seam);
+			vec4 parent_surface = ground_mask(parent_grid, u_coarser_wrap, u_coarser_surface);
+			parent_road = parent_surface.r;
+			surface = mix(surface, parent_surface, seam);
+			road_seam = seam;
 		}
 	}
 
@@ -217,25 +282,51 @@ void fragment() {
 		vec2 edge = abs(atlas_uv - 0.5);
 		atlas_weight = distance_weight * (1.0 - smoothstep(0.36, 0.49, max(edge.x, edge.y)));
 		if (atlas_weight > 0.0) {
-			surface.rg = mix(surface.rg, textureLod(u_regional_map, atlas_uv, 0.0).rg, atlas_weight);
+			vec2 atlas = textureLod(u_regional_map, atlas_uv, 0.0).rg;
+			surface.rg = mix(surface.rg, atlas, atlas_weight);
+			// Both rings share the same regional road value and weight.
+			fine_road = mix(fine_road, atlas.r, atlas_weight);
+			parent_road = mix(parent_road, atlas.r, atlas_weight);
 		}
 	}
 	NORMAL = normalize((VIEW_MATRIX * vec4(mix(world_n, vec3(0.0, 1.0, 0.0), sea * 0.96), 0.0)).xyz);
 
 	// 3) 城市水泥硬化区（G 通道 * u_layer3_control.z）：避开深水河槽
-	float urban_w = surface.g * u_layer3_control.z * (1.0 - max(water_w, sea));
+	float settlement = surface.g;
 	vec3 roof_color = mix(u_urban_albedo, vec3(0.322, 0.279, 0.244), max(atlas_weight, u_macro_blend));
+	if (u_authored_city_surface) {
+		float roof_mask = smoothstep(0.18, 0.38, settlement) * (1.0 - smoothstep(0.59, 0.78, settlement));
+		vec3 paved = mix(roof_color, vec3(0.41, 0.37, 0.29), 0.47);
+		vec3 roofs = mix(vec3(0.22, 0.22, 0.21), vec3(0.45, 0.31, 0.20), smoothstep(0.39, 0.65, settlement));
+		roof_color = mix(paved, roofs, roof_mask);
+		settlement = smoothstep(0.08, 0.28, settlement);
+	}
+	float urban_w = settlement * u_layer3_control.z * (1.0 - max(water_w, sea));
 	albedo = mix(albedo, roof_color, urban_w * 0.94);
 
 	// 4) 16x16 @4m 路网（R 通道 * u_layer3_control.x）：深槽桥面交点保持河水穿行桥下
 	float road_raw = surface.r * u_layer3_control.x * (1.0 - sea);
 	road_raw *= (1.0 - smoothstep(0.34, 0.56, river_raw));
 	float curb_w = smoothstep(0.10, 0.42, road_raw);
-	float asphalt_w = smoothstep(0.42, 0.78, road_raw);
-	float regional = max(u_macro_blend, max(atlas_weight, smoothstep(8.0, 40.0, u_spacing)));
-	vec3 road_col = mix(mix(u_urban_albedo * 0.65, u_layer3_albedo, asphalt_w),
-			vec3(0.385, 0.378, 0.352), regional);
-	albedo = mix(albedo, road_col, mix(curb_w, min(road_raw * 0.76, 0.55), regional));
+	// The fine ring shades with its own spacing; past the seam the parent ring's own
+	// spacing (x2) must own the road, so blend the shaded results, not the masks.
+	vec4 fine_layer = road_shading(fine_road, u_spacing, sea, river_raw, atlas_weight);
+	vec3 albedo_fine = mix(albedo, fine_layer.rgb, fine_layer.a);
+	if (road_seam > 0.0) {
+		vec4 coarse_layer = road_shading(parent_road, u_spacing * 2.0, sea, river_raw, atlas_weight);
+		vec3 albedo_coarse = mix(albedo, coarse_layer.rgb, coarse_layer.a);
+		albedo = mix(albedo_fine, albedo_coarse, road_seam);
+	} else {
+		albedo = albedo_fine;
+	}
+
+	if (u_city_site_count > 0) {
+		vec4 city_detail = city_color_detail(v_world.xz, distance(v_world.xz, CAMERA_POSITION_WORLD.xz), atlas_weight);
+		// Retain the warm pavement from the layout under the outdoor skylight.
+		albedo = mix(albedo, city_detail.rgb * vec3(0.91, 0.83, 0.72), city_detail.a);
+		vec3 map_normal = (VIEW_MATRIX * vec4(0.0, 1.0, 0.0, 0.0)).xyz;
+		NORMAL = normalize(mix(NORMAL, map_normal, city_detail.a * u_city_color_blend * 0.28));
+	}
 
 	// 5) 破坏着色（A 通道 * u_layer3_control.y）
 	//    0-0.45 区域废墟暗斑：冲击范围内坍塌建筑留下的尘灰。

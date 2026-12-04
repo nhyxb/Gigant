@@ -57,7 +57,7 @@ func _process(_delta: float) -> bool:
 func _check_registration() -> void:
 	_expect(ClassDB.class_exists("GigantTerrainHeight"), "ClassDB 已注册 GigantTerrainHeight")
 	_expect(ClassDB.class_exists("GigantTerrain"), "ClassDB 已注册 GigantTerrain")
-	_expect(GigantTerrainHeight.get_version() == 3, "TERRAIN_HEIGHT_VERSION == 3")
+	_expect(GigantTerrainHeight.get_version() == 4, "当前 TERRAIN_HEIGHT_VERSION == 4（ADR-23）")
 	var shader := load(SHADER_PATH) as Shader
 	_expect(shader != null, "正式地形 shader 可加载（%s）" % SHADER_PATH)
 	if shader == null:

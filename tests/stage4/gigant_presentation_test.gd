@@ -276,20 +276,24 @@ func _check_giant_presentation() -> void:
 	_expect(int(far.visible_footprints) == 0 and int(far.pixel_culled) > int(near.pixel_culled),
 			"a footprint below the pixel threshold is culled")
 
-	# The smaller 400 m ring still streams single buildings around the giant.
+	# The bounded palette ring retains single buildings in the visible city.
 	for tier in [1, 2, 3]:
 		await _change_tier(sandbox, 1, tier)
 	await _wait(func() -> bool: return (_stream_settled(world) and world._prefetched_city.is_empty() and
 			int(world.city_renderer.get_stats().s0_buildings) > 0), 900,
 			"single buildings stream in at 400 m")
 	var render: Dictionary = world.city_renderer.get_stats()
-	if world.catalog_report.kenney_ids.size() == world.catalog_report.archetype_count:
+	if world.catalog_report.authored_archetype_count > 0:
+		_expect(render.s0_lod0 + render.s0_lod1 > 0 and render.s0_lod2 > 0,
+				"400 m keeps original Kenney models and their middle meshes")
+	elif world.catalog_report.kenney_ids.size() == world.catalog_report.archetype_count:
 		_expect(render.s0_lod0 + render.s0_lod1 > 0 and render.s0_far > 0 and render.s0_lod2 == 0,
 				"400 m retains Kenney buildings with a shared S0Far outer band (%d/%d/%d/%d)" %
 				[render.s0_lod0, render.s0_lod1, render.s0_lod2, render.s0_far])
 	elif world.catalog_report.kenney_ids.is_empty():
 		_expect(render.s0_buildings == render.s0_lod2, "400 m fallback still uses palette LOD2")
-	_expect(is_equal_approx(float(world.stream.get_ring_stats(S0).radius_m), world.profile.get_palette_ring_radius_m()),
+	var palette_radius := minf(world.profile.get_s0_fine_render_radius_m(), world.profile.get_palette_ring_radius_m())
+	_expect(is_equal_approx(float(world.stream.get_ring_stats(S0).radius_m), palette_radius),
 			"the palette ring uses the profile radius")
 	_expect(int(render.ruin_capacity_overflows) == 0, "ruin pools absorb the restored ruins")
 	var fine_events: int = int(core.get_stats().events)
@@ -297,13 +301,16 @@ func _check_giant_presentation() -> void:
 	var precise: Dictionary = core.get_footprint(fine_events + 1)
 	_expect(not precise.is_empty() and float(precise.height_m) == 400.0 and not bool(precise.damage),
 			"a 400 m landing keeps its fine outline and damage")
-	await _change_tier(sandbox, 1, 4)
-	await _wait(func() -> bool: return _stream_settled(world), 600, "proxies replace single buildings at 800 m")
-	_expect(int(world.stream.get_ring_stats(S0).wanted_count) == 0, "800 m drops single buildings")
+	for tier in [4, 5]:
+		await _change_tier(sandbox, 1, tier)
+		await _wait(func() -> bool: return _stream_settled(world) and world._prefetched_city.is_empty(), 1200,
+				"detailed and low-poly blocks stream in at %d m" % (50 << tier))
+		var visible_city := world.city_renderer.get_stats()
+		_expect(int(world.stream.get_ring_stats(S0).wanted_count) > 0 and visible_city.s0_lod1 > 0 and visible_city.s1_proxies > 0,
+				"%d m keeps individual Kenney models and low-poly blocks" % (50 << tier))
 
 	# Relief only fades from 6,400 m and follows the observation height smoothly.
-	for tier in [5, 6]:
-		await _change_tier(sandbox, 1, tier)
+	await _change_tier(sandbox, 1, 6)
 	_expect(is_equal_approx(world.terrain.get_relief_scale(), 1.0), "relief is complete below 3,200 m")
 	await _change_tier(sandbox, 1, 7)
 	await _wait(func() -> bool: return world.terrain.get_relief_scale() < 0.75, 300, "relief fades at 6,400 m")

@@ -1,5 +1,7 @@
 #include "gigant_terrain.h"
 
+#include <godot_cpp/variant/packed_vector4_array.hpp>
+
 #include "gigant_grid.h"
 
 #include <godot_cpp/classes/array_mesh.hpp>
@@ -898,6 +900,7 @@ Dictionary GigantTerrain::set_camera_global(int64_t p_chunk_x, int64_t p_chunk_z
 	cam_gx = new_gx;
 	cam_gz = new_gz;
 	camera_set = true;
+	_update_city_atlas_sites(cx, cz);
 
 	int64_t total_texels = 0;
 	int64_t levels_shifted = 0;
@@ -1031,6 +1034,7 @@ Dictionary GigantTerrain::on_origin_shifted(const Vector3 &p_offset) {
 	origin_off_x = ogx - (double)(origin_chunk_x * CHUNK_M);
 	origin_off_z = ogz - (double)(origin_chunk_z * CHUNK_M);
 	_bind_regional_atlas_origin();
+	_bind_city_atlas_sites();
 	for (int64_t l = 0; l < level_count; l++) {
 		_update_node_position(l);
 		if (relief_focus_valid) {
@@ -1106,8 +1110,68 @@ void GigantTerrain::set_regional_city_surface(const Ref<GigantCityGenerator> &p_
 		regional_atlas.unref();
 		regional_city = p_city;
 		regional_surface = std::make_unique<GigantCityGenerator::SurfaceQuery>(*p_city.ptr());
+		city_atlas_sites_valid = false;
+	}
+	for (const auto &material : materials) {
+		if (material.is_valid()) {
+			material->set_shader_parameter("u_authored_city_surface", p_city.is_valid() && p_city->uses_city_layout());
+		}
 	}
 	regional_dirty = (1 << level_count) - 1;
+}
+
+void GigantTerrain::set_city_color_atlas(const Ref<Texture2D> &p_texture) {
+	city_color_atlas = p_texture;
+	city_atlas_sites_valid = false;
+	for (const auto &material : materials) {
+		material->set_shader_parameter("u_city_color_atlas", city_color_atlas);
+	}
+	_update_city_atlas_sites(int64_t(std::floor(cam_gx / CHUNK_M)), int64_t(std::floor(cam_gz / CHUNK_M)));
+}
+
+void GigantTerrain::set_city_color_blend(double p_blend) {
+	const double blend = std::clamp(p_blend, 0.0, 1.0);
+	if (city_color_blend == blend) {
+		return;
+	}
+	city_color_blend = blend;
+	for (const auto &material : materials) {
+		material->set_shader_parameter("u_city_color_blend", city_color_blend);
+	}
+}
+
+void GigantTerrain::_update_city_atlas_sites(int64_t p_chunk_x, int64_t p_chunk_z) {
+	if (city_color_atlas.is_null() || regional_city.is_null()) {
+		return;
+	}
+	constexpr int64_t region_chunks = GigantCityGenerator::L1_CELL_M / CHUNK_M;
+	const gigant::ChunkCoord key{_floor_div(p_chunk_x, region_chunks), _floor_div(p_chunk_z, region_chunks)};
+	if (city_atlas_sites_valid && city_atlas_region == key) {
+		return;
+	}
+	city_atlas_sites_valid = true;
+	city_atlas_region = key;
+	city_atlas_sites = regional_city->layout_sites(p_chunk_x, p_chunk_z);
+	_bind_city_atlas_sites();
+}
+
+void GigantTerrain::_bind_city_atlas_sites() {
+	if (city_color_atlas.is_null()) {
+		return;
+	}
+	const double ox = origin_chunk_x * double(CHUNK_M) + origin_off_x;
+	const double oz = origin_chunk_z * double(CHUNK_M) + origin_off_z;
+	PackedVector4Array sites;
+	sites.resize(9);
+	const int count = std::min(9, int(city_atlas_sites.size()));
+	for (int i = 0; i < count; ++i) {
+		const auto &site = city_atlas_sites[i];
+		sites.set(i, Vector4(site.ax - ox, site.az - oz, site.radius, 0.0));
+	}
+	for (const auto &material : materials) {
+		material->set_shader_parameter("u_city_atlas_sites", sites);
+		material->set_shader_parameter("u_city_site_count", count);
+	}
 }
 
 void GigantTerrain::_update_regional_atlas() {
@@ -1597,6 +1661,8 @@ int64_t GigantTerrain::get_level_count() const {
 }
 
 void GigantTerrain::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("set_city_color_atlas", "atlas"), &GigantTerrain::set_city_color_atlas);
+	ClassDB::bind_method(D_METHOD("set_city_color_blend", "weight"), &GigantTerrain::set_city_color_blend);
 	ClassDB::bind_method(D_METHOD("setup", "world_seed", "shader", "height", "level_count",
 					"cam_chunk_x", "cam_chunk_z", "cam_offset"),
 			&GigantTerrain::setup);

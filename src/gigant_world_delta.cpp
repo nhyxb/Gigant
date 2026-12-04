@@ -1,5 +1,7 @@
 #include "gigant_world_delta.h"
 
+#include "gigant_city_layout.h"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -85,7 +87,7 @@ double ContactOutline::square_coverage(Point center, double size) const {
 
 double MacroStamp::index_radius() const {
 	// Preserve the original narrow raised terrain rim and the building query margin.
-	return std::max(outline_radius(), std::max(width, length) * 0.60) + 33.0;
+	return std::max(outline_radius(), std::max(width, length) * 0.60) + CityLayout::MAX_BUILDING_REACH;
 }
 
 double contact_depth(double p_height, bool p_sitting) {

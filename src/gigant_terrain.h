@@ -89,6 +89,8 @@ public:
 
 	void set_world_core(const Ref<GigantWorldCore> &p_core);
 	void set_regional_city_surface(const Ref<GigantCityGenerator> &p_city, bool p_enabled);
+	void set_city_color_atlas(const Ref<Texture2D> &p_texture);
+	void set_city_color_blend(double p_blend);
 	void clear_streamed_surface_control();
 	int64_t apply_crater_changes(const Array &p_impacts);
 
@@ -211,6 +213,13 @@ private:
 	int64_t regional_center_z = 0;
 	void _update_regional_atlas();
 	void _bind_regional_atlas_origin();
+	Ref<Texture2D> city_color_atlas;
+	double city_color_blend = 0.0;
+	bool city_atlas_sites_valid = false;
+	gigant::ChunkCoord city_atlas_region{};
+	std::vector<GigantTerrainHeight::CityAnchor> city_atlas_sites;
+	void _update_city_atlas_sites(int64_t p_chunk_x, int64_t p_chunk_z);
+	void _bind_city_atlas_sites();
 	int64_t surface_flushes = 0;
 
 	Ref<GigantTerrainHeight> height;

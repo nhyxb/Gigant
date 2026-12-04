@@ -7,4 +7,4 @@ Unmodified GLBs and their required `Textures/colormap.png`, selected from Kenney
 - [Industrial](https://kenney.nl/assets/city-kit-industrial): warehouses, factories and utility props.
 - [Roads](https://kenney.nl/assets/city-kit-roads): roadside props and bridge pieces, not flat road tiles.
 
-The 15 production mappings live in `scripts/world/gigant_building_catalog.gd`. Other models are available for scene editing, but are not spawned by the streamer. Procedural roads, bridges, far proxies and ruins are not replaced.
+The original 15 category mappings and the 37 Kenney models used by Main's authored city are registered in `scripts/world/gigant_building_catalog.gd`. Main reads each lot's model and roof tint from the versioned data described in [ADR-23](../../../docs/adr/ADR-23-nine-district-city-layout.md).

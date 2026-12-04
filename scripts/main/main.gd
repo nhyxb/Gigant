@@ -368,6 +368,12 @@ func _move_human(direction: Vector3, delta: float) -> void:
 	human.velocity.x = direction.x * HUMAN_SPEED
 	human.velocity.z = direction.z * HUMAN_SPEED
 	human.velocity.y = maxf(human.velocity.y - 16.0 * delta, -25.0)
+	if direction.length_squared() > 0.001 and delta > 0.0:
+		var waist := human.global_position + Vector3.UP * 0.55
+		var forward := waist + Vector3(human.velocity.x, 0.0, human.velocity.z) * delta
+		var allowed := world.city_renderer.clip_camera_local(waist, forward, 0.30)
+		human.velocity.x = (allowed.x - waist.x) / delta
+		human.velocity.z = (allowed.z - waist.z) / delta
 	human.move_and_slide()
 	if human.is_on_floor():
 		return

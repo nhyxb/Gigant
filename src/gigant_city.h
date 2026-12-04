@@ -46,8 +46,10 @@ class GigantCityGenerator : public RefCounted {
 
 public:
 	// ---- 版本号（ADR-16 §3；变更必须递增，旧版本语义永不原地修改）----
-	static constexpr int64_t CITY_ALGORITHM_VERSION = 3; ///< 五层管线形态/阈值版本
-	static constexpr int64_t BUILDING_ID_VERSION = 1; ///< 永久建筑 ID 哈希域版本
+	static constexpr int64_t LEGACY_CITY_ALGORITHM_VERSION = 3;
+	static constexpr int64_t CITY_ALGORITHM_VERSION = 4; ///< 五层管线形态/阈值版本
+	static constexpr int64_t LEGACY_BUILDING_ID_VERSION = 1;
+	static constexpr int64_t BUILDING_ID_VERSION = 2; ///< 永久建筑 ID 哈希域版本
 
 	// ---- 层尺度（ADR-16 §2）----
 	static constexpr int64_t L1_CELL_M = 12288; ///< L1 大区域格（∈10–50 km）
@@ -106,6 +108,7 @@ public:
 	static constexpr int64_t CAT_COMMERCIAL = 1;
 	static constexpr int64_t CAT_INDUSTRIAL = 2;
 	static constexpr int64_t CAT_CBD = 3;
+	static constexpr int64_t FAR_LOT_STRIDE = 7;
 
 	GigantCityGenerator();
 	~GigantCityGenerator() override;
@@ -126,6 +129,7 @@ public:
 		uint64_t id;
 		double x, z, width, depth, height, base_y;
 		int64_t durability, category, floors;
+		double heading_deg = 0.0;
 	};
 	// Lifetime is one L1 query. Buildings are generated from their 64 m owner bucket.
 	class BuildingQuery;
@@ -146,6 +150,9 @@ public:
 
 	/// 配置统计（无生成计数——生成路径 const 无共享可变态，线程安全合同）。
 	Dictionary get_stats() const;
+	Vector3 sample_layout_surface(double p_x, double p_z) const;
+	std::vector<GigantTerrainHeight::CityAnchor> layout_sites(int64_t p_chunk_x, int64_t p_chunk_z) const;
+	bool uses_city_layout() const { return height.is_valid() && height->get_city_layout(); }
 
 	// ---- 常量查询（测试交叉核对 ADR-16 阈值）----
 	static int64_t get_city_algorithm_version();
@@ -175,6 +182,12 @@ private:
 
 	Dictionary _generate_chunk(int64_t p_chunk_x, int64_t p_chunk_z, std::vector<Building> *p_buildings_only,
 			const std::vector<CityAnchor> *p_region = nullptr) const;
+
+	void _authored_buildings(int64_t p_chunk_x, int64_t p_chunk_z, const std::vector<CityAnchor> &p_cities,
+			std::vector<Building> *p_logic, Array &r_buildings, Array &r_decorations, Array &r_proxies,
+			int64_t (&r_categories)[4]) const;
+	gigant::CityLayout::Surface _authored_surface(const std::vector<CityAnchor> &p_cities, double p_x, double p_z) const;
+	const CityAnchor *_layout_anchor(const std::vector<CityAnchor> &p_cities, double p_x, double p_z) const;
 
 	// ---- L1 ----
 	/// L1 格锚点判定（存在性 + 禁建校验）；不存在时 exists=false。

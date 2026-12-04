@@ -132,6 +132,16 @@ bool GigantMultiMeshPool::update_instance_transform(int64_t p_logical_id, const 
 	return true;
 }
 
+bool GigantMultiMeshPool::update_instance_color(int64_t p_logical_id, const Color &p_color) {
+	const int64_t index = get_instance_index(p_logical_id);
+	if (!use_colors || index < 0) {
+		return false;
+	}
+	color_at_index[index] = p_color;
+	multimesh->set_instance_color(index, p_color);
+	return true;
+}
+
 Dictionary GigantMultiMeshPool::remove_batch(const PackedInt64Array &p_logical_ids) {
 	Dictionary out;
 	ERR_FAIL_COND_V_MSG(multimesh.is_null(), out, "GigantMultiMeshPool: not attached.");

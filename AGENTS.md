@@ -22,6 +22,7 @@
 ## 4. 当前阶段约束（重要）
 - **阶段 4 已闭环，当前实施阶段 5 第一步**。工作范围是超大尺度表现、跨尺度过渡和降档帧预算。人类观察者近域始终保留精细模拟与三维建筑。[ADR-20 主决策](docs/adr/ADR-20-multiscale-world-representation.md)
 - 新增系统、引入依赖或偏离基线前，先更新决策记录（本文件或 ADR），再动代码。
+- Main 的正式城市布局遵循 [ADR-23](docs/adr/ADR-23-nine-district-city-layout.md)。保留 64 m 流式、地形和跨尺度结算契约。
 
 ## 5. 验证纪律
 - 修改任何 `.gd` / `.tscn` / `project.godot` 后，必须以 headless 方式用引擎实际验证（如 `godot --headless --check-only`、`--quit-after`、`--import`），以引擎输出为准；不允许"看起来正确"即宣称完成。

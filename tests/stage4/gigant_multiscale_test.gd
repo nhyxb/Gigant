@@ -60,7 +60,8 @@ func _run() -> void:
 			quit(1)
 			return
 	for frame in 180:
-		if int(world.city_renderer.get_stats().s0_ruins) > 0:
+		var near_ring: Dictionary = world.stream.get_ring_stats(S0)
+		if near_ring.active_count == near_ring.wanted_count and world._prefetched_city.is_empty():
 			break
 		OS.delay_msec(2)
 		await process_frame
@@ -68,8 +69,8 @@ func _run() -> void:
 	var owner_delta := core.get_chunk_delta(building.chunk_x, building.chunk_z)
 	_expect(building.id in owner_delta.destroyed and owner_delta.has_crater, "same 64 m owner and permanent ID restored after descending")
 	var renderer := world.city_renderer.get_stats()
-	_expect(int(renderer.s0_ruins) > 0 and not world.city_renderer.lookup_building(building.id).get("exists", false),
-			"loaded S0 presents destroyed buildings as whitebox ruins")
+	_expect(int(renderer.s0_ruins) == 0 and not world.city_renderer.lookup_building(building.id).get("exists", false),
+			"loaded S0 preserves the clearing inside the macro footprint")
 	_expect(int(core.get_stats().dirty_chunks) == 0, "fine readback and ruin mounting do not allocate dirty chunks")
 	_expect(world.city_renderer.verify_all_mappings().ok, "dense pools still map IDs after descent")
 	_expect(world.terrain.verify_consistency(384).ok, "height tiles agree through successive changes of base level")
@@ -180,7 +181,7 @@ func _check_macro_stamp(sandbox: Sandbox, building: Dictionary) -> void:
 	var footprint_blocks := float(profile.seat_length_m) * float(profile.seat_width_m) / (64.0 * 64.0)
 	_expect(status.dirty_chunks == 0 and status.macro_stamps == 1 and status.macro_index_entries <= 4 and
 			footprint_blocks > 10000, "one indexed stamp for a contact spanning tens of thousands of chunks")
-	_expect(is_equal_approx(core.height_delta(wx, wz), -153.6), "51,200 m seat stops at the capped depth, far from the centimetre limit")
+	_expect(is_equal_approx(core.height_delta(wx, wz), -307.2), "51,200 m seat reaches 307.2 m")
 	_expect(core.is_destroyed(building.chunk_x, building.chunk_z, building.id), "seeded building dies under the same stamp")
 	var colored := false
 	var painted_city := false

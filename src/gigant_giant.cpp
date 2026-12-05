@@ -692,7 +692,7 @@ void GigantGiantSimulation::logical_contact(int64_t p_kind) {
 	point.z += offset.y;
 	gigant::grid::normalize(point.chunk_x, point.chunk_z, point.x, point.z);
 	point.y = ground_height(world_x(point), world_z(point));
-	// The octagonal sole is oriented down local -Z in the animation frame.
+	// The sole points down local -Z in the animation frame.
 	submit_contact(p_kind, point, p_kind == gigant::SIT_DOWN ? yaw : yaw + HALF_TURN);
 }
 

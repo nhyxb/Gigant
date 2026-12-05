@@ -2,6 +2,7 @@
 
 #include <godot_cpp/variant/packed_vector4_array.hpp>
 
+#include "gigant_giant.h"
 #include "gigant_grid.h"
 
 #include <godot_cpp/classes/array_mesh.hpp>
@@ -117,10 +118,8 @@ void GigantTerrain::_shift_base_level(int64_t p_direction) {
 	for (int64_t l = 0; l < level_count; ++l) {
 		const int64_t mesh_spacing = int64_t(1) << l;
 		const float extent = float(CELLS_PER_SIDE / 2 * mesh_spacing);
-		const float bottom = -380.0f - float(_skirt_depth(l));
 		nodes[l]->set_scale(Vector3(scale, 1, scale));
-		nodes[l]->set_custom_aabb(AABB(Vector3(-extent, bottom, -extent),
-				Vector3(2 * extent, 360.0f - bottom, 2 * extent)));
+		nodes[l]->set_custom_aabb(_level_bounds(l, extent));
 		_bind_level_textures(l);
 		materials[l]->set_shader_parameter("u_skirt_scale",
 				_skirt_depth(l) / _skirt_depth_for_spacing(mesh_spacing));
@@ -128,6 +127,14 @@ void GigantTerrain::_shift_base_level(int64_t p_direction) {
 		_update_wrap_uniform(l);
 	}
 	++horizon_level_changes;
+}
+
+AABB GigantTerrain::_level_bounds(int64_t p_level, float p_extent) const {
+	static const double deepest_seat = std::ceil(gigant::contact_depth(
+			GigantGiantSimulation::profile_for(GigantGiantSimulation::MAX_TIER).height, true));
+	const double damage_depth = world_core.is_valid() ? deepest_seat : 0.0;
+	const float bottom = -120.0f - float(_skirt_depth(p_level) + damage_depth);
+	return AABB(Vector3(-p_extent, bottom, -p_extent), Vector3(2.0f * p_extent, 360.0f - bottom, 2.0f * p_extent));
 }
 
 int64_t GigantTerrain::_start_cell_x(int64_t p_level) const {
@@ -380,6 +387,31 @@ int64_t GigantTerrain::surface_spacing(double p_wx, double p_wz) const {
 	return _spacing(level_count - 1);
 }
 
+GigantTerrain::SurfaceWindow GigantTerrain::surface_window(int64_t p_level) const {
+	const int64_t spacing = _spacing(p_level);
+	return {_start_cell_x(p_level) * spacing, _start_cell_z(p_level) * spacing, spacing};
+}
+
+void GigantTerrain::set_footprint_surface(const Ref<ImageTexture> &p_shapes, const Ref<ImageTexture> &p_bins) {
+	const PackedVector2Array sole = GigantWorldCore::get_contact_outline(gigant::LEFT_FOOT);
+	const PackedVector2Array seat = GigantWorldCore::get_contact_outline(gigant::SIT_DOWN);
+	for (int64_t level = 0; level < level_count; ++level) {
+		const Ref<ShaderMaterial> &material = materials[size_t(level)];
+		material->set_shader_parameter("u_footprint_shapes", p_shapes);
+		material->set_shader_parameter("u_footprint_bins", p_bins);
+		material->set_shader_parameter("u_footprint_level", level);
+		material->set_shader_parameter("u_sole", sole);
+		material->set_shader_parameter("u_seat", seat);
+		material->set_shader_parameter("u_footprint_enabled", false);
+	}
+}
+
+void GigantTerrain::enable_footprint_surface(bool p_enabled) {
+	for (const Ref<ShaderMaterial> &material : materials) {
+		material->set_shader_parameter("u_footprint_enabled", p_enabled);
+	}
+}
+
 double GigantTerrain::surface_height(double p_wx, double p_wz) const {
 	ERR_FAIL_COND_V(!initialized || !std::isfinite(p_wx) || !std::isfinite(p_wz), 0.0);
 	const Vector2 point(p_wx, p_wz);
@@ -555,20 +587,8 @@ void GigantTerrain::_eval_surface_cell(int64_t p_level, int64_t p_wx_cell, int64
 	r_rgba[0] = to_u8(road_w);
 	r_rgba[1] = to_u8(urban_w);
 	r_rgba[2] = to_u8(river_w);
-	// A: 0.55-1.0 turned soil inside a footprint, 0-0.45 the stain of its shock
-	// stain under the contact polygon (ADR-20 阶段 5 实施附录).
-	float damage = 0.0f;
-	if (world_core.is_valid()) {
-		const float coverage = world_core->deltas().footprint_coverage(world_x, world_z, double(s));
-		damage = 0.45f * coverage;
-		if (coverage > 0.95f) {
-			const float depth_m = std::abs(world_core->deltas().height_cm(world_x, world_z)) * 0.01f;
-			if (depth_m > 0.0f) {
-				damage = 0.55f + 0.45f * std::min(1.0f, depth_m / 1.2f);
-			}
-		}
-	}
-	r_rgba[3] = to_u8(damage);
+	// Keep coverage linear so filtering across texels and rings preserves the mask.
+	r_rgba[3] = world_core.is_valid() ? to_u8(world_core->deltas().footprint_coverage(world_x, world_z, double(s))) : 0;
 }
 
 void GigantTerrain::_full_regen_surface_level(int64_t p_level) {
@@ -796,7 +816,7 @@ void GigantTerrain::_build_level(int64_t p_level, const Ref<Shader> &p_shader) {
 	mi->set_name(String("TerrainL") + _i(p_level));
 	mi->set_mesh(mesh);
 	const float ext = (float)(CELLS_PER_SIDE * s);
-	mi->set_custom_aabb(AABB(Vector3(-ext, -120.0f, -ext), Vector3(2.0f * ext, 480.0f, 2.0f * ext)));
+	mi->set_custom_aabb(_level_bounds(p_level, ext));
 	mi->set_cast_shadows_setting(GeometryInstance3D::SHADOW_CASTING_SETTING_OFF);
 	nodes[(size_t)p_level] = mi;
 	add_child(mi);
@@ -1090,11 +1110,8 @@ void GigantTerrain::set_world_core(const Ref<GigantWorldCore> &p_core) {
 	world_core = p_core;
 	enable_surface_control(true);
 	for (int64_t l = 0; l < level_count; ++l) {
-		AABB bounds = nodes[l]->get_custom_aabb();
-		// L0 height differences can reach the signed centimeter storage limit.
-		bounds.position.y -= 340.0f + float(_skirt_depth(l));
-		bounds.size.y += 340.0f + float(_skirt_depth(l));
-		nodes[l]->set_custom_aabb(bounds);
+		const float extent = nodes[l]->get_custom_aabb().size.x * 0.5f;
+		nodes[l]->set_custom_aabb(_level_bounds(l, extent));
 		_full_regen_level(l);
 		_full_regen_surface_level(l);
 	}

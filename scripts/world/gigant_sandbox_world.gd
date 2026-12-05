@@ -15,7 +15,6 @@ enum CityDetail { BUILDINGS, PROXIES, SURFACE }
 const SKY_SHADER := preload("res://assets/shaders/gigant_sky.gdshader")
 const CITY_COLOR_ATLAS := preload("res://data/city/tokyo_color_v1.png")
 const TERRAIN_SHADER := preload("res://assets/shaders/gigant_terrain_clipmap.gdshader")
-const FOOTPRINT_SHADER := preload("res://assets/shaders/gigant_footprint.gdshader")
 const DUST_SHADER := preload("res://assets/shaders/gigant_impact_dust.gdshader")
 const CLOUD_SHADER := preload("res://assets/shaders/gigant_transition_clouds.gdshader")
 const RIPPLE_SHADER := preload("res://assets/shaders/gigant_impact_ripple.gdshader")
@@ -122,7 +121,7 @@ func setup(force_whitebox: bool) -> bool:
 func _setup_presentation() -> void:
 	footprints.name = "Footprints"
 	add_child(footprints)
-	footprints.setup(FOOTPRINT_SHADER, profile.get_footprint_cell_budget(), FOOTPRINT_MIN_PIXELS)
+	footprints.setup(profile.get_footprint_cell_budget(), FOOTPRINT_MIN_PIXELS)
 	footprints.set_terrain(terrain)
 	footprints.set_world_core(authority)
 
@@ -174,8 +173,6 @@ func present_impacts(impacts: Array) -> void:
 	var ruins := city_renderer.apply_destruction(impacts)
 	if not ruins.is_empty():
 		ruins_requested.emit(ruins)
-	# New craters change the surface under outlines that are already drawn.
-	footprints.invalidate()
 	for impact: Dictionary in impacts:
 		effects.present_impact(impact, _observer_height_m)
 	impacts_resolved.emit(impacts)
@@ -245,8 +242,7 @@ func update_view(actor: Node3D, camera: Camera3D, view_transform: Transform3D, g
 
 
 func _update_footprints(camera: Camera3D, view_transform: Transform3D) -> void:
-	# Outlines of every scale share one draw; small or distant ones drop out by
-	# projected size before any geometry is produced (ADR-20 表现层附录 §4).
+	# Select projected marks before their details are shaded by the Clipmap.
 	var size := camera.get_viewport().get_visible_rect().size
 	var pixels_per_metre := size.y / (2.0 * tan(deg_to_rad(camera.fov * 0.5)))
 	var outline_far_m := minf(camera.far, _terrain_view_far_m) if _terrain_view_far_m > 0.0 else camera.far

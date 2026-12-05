@@ -212,7 +212,8 @@ void GigantImpactEffects::present_impact(const Dictionary &p_impact, double p_ob
 	const double length = (double)p_impact.get("footprint_length_m", 7.0);
 	const double width = (double)p_impact.get("footprint_width_m", 2.9);
 	const double yaw = (double)p_impact.get("yaw", 0.0);
-	const bool seated = (int64_t)p_impact.get("kind", 0) == 2;
+	const auto kind = gigant::ContactKind(int64_t(p_impact.get("kind", gigant::LEFT_FOOT)));
+	const bool seated = kind == gigant::SIT_DOWN;
 	const double scale = std::max(height, 1.0) / 50.0;
 	const double ground = terrain != nullptr && terrain->is_initialized()
 			? terrain->surface_height(world_x, world_z) : (double)offset.y;
@@ -227,37 +228,37 @@ void GigantImpactEffects::present_impact(const Dictionary &p_impact, double p_ob
 	const int64_t dust_count = std::llround((double)dust_per_impact * amount * (1.0 - 0.75 * far_mix));
 	const float lifetime = 1.0f + 0.35f * (float)std::log2(scale + 1.0);
 	const double speed = 6.0 + 0.35 * std::min(length, 400.0);
-	const double cos_yaw = std::cos(yaw), sin_yaw = std::sin(yaw);
-	const auto outward = [&](double &r_x, double &r_z) {
-		const double angle = _random() * 6.283185307179586;
-		const double along = std::sin(angle), across = std::cos(angle);
-		r_x = across * cos_yaw + along * sin_yaw;
-		r_z = along * cos_yaw - across * sin_yaw;
-		return std::make_pair(across, along);
+	const gigant::ContactOutline rim(kind, width, length, std::cos(yaw), std::sin(yaw));
+	const auto rim_ground = [&](double x, double z) {
+		return terrain != nullptr && terrain->is_initialized()
+				? float(terrain->surface_height(world_x + x, world_z + z) - origin_offset.y) : centre.y;
 	};
 	for (int64_t i = 0; i < debris_count; ++i) {
 		if ((int64_t)debris.size() >= debris_capacity) {
 			++debris_dropped;
 			break;
 		}
-		double dir_x, dir_z;
-		const auto local = outward(dir_x, dir_z);
-		// Fragments leave from anywhere inside the outline and fly outwards.
-		const double reach = std::sqrt(_random()) * 0.5;
+		const size_t edge = size_t(i) % rim.vertices.size();
+		const auto &a = rim.vertices[edge];
+		const auto &b = rim.vertices[(edge + 1) % rim.vertices.size()];
+		const double t = _random();
+		const Vector3 outward = Vector3(b.z - a.z, 0.0, a.x - b.x).normalized();
 		Debris piece;
-		piece.position = centre + Vector3((float)(local.first * reach * width), 0.0f, (float)(local.second * reach * length));
+		piece.size = (float)std::clamp(width * 0.05, 0.35, 12.0) * (float)(0.6 + 0.8 * _random());
+		// Leave room for the rotating mesh beyond the contact edge.
+		const double x = a.x + (b.x - a.x) * t + outward.x * piece.size;
+		const double z = a.z + (b.z - a.z) * t + outward.z * piece.size;
+		piece.position = Vector3(centre.x + float(x), rim_ground(x, z), centre.z + float(z));
 		const double launch = speed * (0.45 + 0.65 * _random());
-		piece.velocity = Vector3((float)(dir_x * launch * (0.5 + 0.5 * _random())),
-				(float)(launch * (0.55 + 0.6 * _random())), (float)(dir_z * launch * (0.5 + 0.5 * _random())));
+		piece.velocity = outward * float(launch * (0.5 + 0.5 * _random()));
+		piece.velocity.y = float(launch * (0.55 + 0.6 * _random()));
 		piece.axis = Vector3((float)_random() - 0.5f, (float)_random() - 0.5f, (float)_random() - 0.5f).normalized();
 		piece.rotation = Basis(piece.axis, (float)(_random() * 6.28318530718));
 		piece.spin = (float)(2.0 + 7.0 * _random());
-		piece.size = (float)std::clamp(width * 0.05, 0.35, 12.0) * (float)(0.6 + 0.8 * _random());
 		piece.life = lifetime * (float)(0.8 + 0.5 * _random());
 		debris.push_back(piece);
 		++debris_spawned;
 	}
-	const gigant::ContactOutline rim(width, length, cos_yaw, sin_yaw);
 	for (int64_t i = 0; i < dust_count; ++i) {
 		if ((int64_t)dust.size() >= dust_capacity) {
 			++dust_dropped;
@@ -272,10 +273,7 @@ void GigantImpactEffects::present_impact(const Dictionary &p_impact, double p_ob
 		const float drift = float(std::clamp(width * 0.033, 0.15, 55.0));
 		Dust puff;
 		puff.size = float(std::clamp(width * 0.15, 0.30, 240.0));
-		const float edge_ground = terrain != nullptr && terrain->is_initialized()
-				? float(terrain->surface_height(world_x + x, world_z + z) - origin_offset.y)
-				: centre.y;
-		puff.position = Vector3(centre.x + float(x), edge_ground + puff.size * 0.10f, centre.z + float(z));
+		puff.position = Vector3(centre.x + float(x), rim_ground(x, z) + puff.size * 0.10f, centre.z + float(z));
 		puff.velocity = Vector3(float(x), 0, float(z)).normalized() * drift;
 		puff.velocity.y = puff.size * 0.11f;
 		puff.growth = float(0.35 + 0.18 * _random());

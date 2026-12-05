@@ -116,8 +116,8 @@ func _check_extreme_view_and_recovery(sandbox: Sandbox) -> void:
 			"normal near-depth rendering resumes at 50 m")
 	_expect(world._city_commit_peak <= (16 if world.mobile else 48), "city batches never exceed the frame cap")
 	if not home.is_empty():
-		_expect(world.city_renderer.get_stats().s0_ruins > 0 and not world.city_renderer.lookup_building(home.id).get("exists", false),
-				"near city restores the same destroyed permanent ID as ruins")
+		_expect(world.city_renderer.get_stats().s0_ruins == 0 and not world.city_renderer.lookup_building(home.id).get("exists", false),
+				"near city preserves the clearing inside the largest seat footprint")
 	_expect(world.city_renderer.verify_all_mappings().ok, "world-stream IDs stay aligned through the direct transition")
 
 

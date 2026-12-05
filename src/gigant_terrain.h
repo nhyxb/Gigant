@@ -120,6 +120,13 @@ public:
 	double surface_height(double p_wx, double p_wz) const;
 	/// Grid spacing in metres of the level that draws a world position.
 	int64_t surface_spacing(double p_wx, double p_wz) const;
+	// World-space extent of a level before its inner seam is stitched.
+	struct SurfaceWindow {
+		int64_t x, z, spacing;
+	};
+	SurfaceWindow surface_window(int64_t p_level) const;
+	void set_footprint_surface(const Ref<ImageTexture> &p_shapes, const Ref<ImageTexture> &p_bins);
+	void enable_footprint_surface(bool p_enabled);
 
 	// Relief attenuation (ADR-20 表现层附录 §2). Only hill and ridge relief is scaled;
 	// footprint depth stays. The area within p_inner_m of the focus keeps its full relief.
@@ -257,6 +264,7 @@ private:
 	int64_t _start_cell_z(int64_t p_level) const;
 
 	void _build_level(int64_t p_level, const Ref<Shader> &p_shader);
+	AABB _level_bounds(int64_t p_level, float p_extent) const;
 	void _full_regen_level(int64_t p_level); ///< 全量重算 + 发布
 	void _publish_tile(int64_t p_level); ///< tile → Image → ImageTexture.update
 	Ref<GigantWorldCore> world_core;

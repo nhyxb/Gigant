@@ -5,11 +5,11 @@
 #include "gigant_sound_delay.h"
 #include "gigant_world_delta.h"
 
+#include <godot_cpp/variant/packed_vector2_array.hpp>
 #include <godot_cpp/variant/transform3d.hpp>
 
 namespace gigant {
 
-enum ContactKind { LEFT_FOOT, RIGHT_FOOT, SIT_DOWN };
 struct ContactEvent {
 	uint64_t id;
 	ContactKind kind;
@@ -60,6 +60,7 @@ public:
 			const Vector3 &p_offset, double p_yaw);
 	bool contact_hits_human(int64_t p_kind, int64_t p_tier, const Transform3D &p_contact,
 			const Vector3 &p_feet, double p_radius) const;
+	static PackedVector2Array get_contact_outline(int64_t p_kind);
 	bool last_contact_blocked() const { return blocked_last; }
 	bool is_destroyed(int64_t p_cx, int64_t p_cz, int64_t p_id) const;
 	std::vector<uint64_t> destroyed_ids(gigant::ChunkCoord p_key) const;

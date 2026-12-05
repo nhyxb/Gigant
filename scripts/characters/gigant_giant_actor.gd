@@ -17,11 +17,6 @@ const GAIT_STOP_BLEND_RATE := 3.5
 const GBA_REFERENCE_HEIGHT := 25.2
 const FINGER_DIGITS := ["Index", "Middle", "Ring", "Little"]
 const FINGER_SECTIONS := ["Proximal", "Intermediate", "Distal"]
-const CORNERS := [
-	Vector2(-0.30, -0.5), Vector2(0.30, -0.5), Vector2(0.50, -0.29), Vector2(0.50, 0.34),
-	Vector2(0.37, 0.50), Vector2(-0.37, 0.50), Vector2(-0.50, 0.34), Vector2(-0.50, -0.29),
-]
-
 var rig: Loader.Rig
 var ik: GigantFootIK
 var contact_revision := 0
@@ -275,7 +270,7 @@ func commit_collision(profile: Dictionary, revision: int) -> void:
 	var foot_size := Vector2(profile["foot_width_m"], profile["foot_length_m"])
 	var sit_size := Vector2(profile["seat_width_m"], profile["seat_length_m"])
 	var replacements: Array[ConvexPolygonShape3D] = [
-		_make_contact_shape(foot_size), _make_contact_shape(foot_size), _make_contact_shape(sit_size),
+		_make_contact_shape(0, foot_size), _make_contact_shape(1, foot_size), _make_contact_shape(2, sit_size),
 	]
 	# Prepare all resources, then replace the shapes in this physics step before
 	# contacts are read. The body carries no interpolated model scale.
@@ -288,10 +283,10 @@ func commit_collision(profile: Dictionary, revision: int) -> void:
 	_ik_height = 0.0
 
 
-func _make_contact_shape(size: Vector2) -> ConvexPolygonShape3D:
+func _make_contact_shape(kind: int, size: Vector2) -> ConvexPolygonShape3D:
 	var shape := ConvexPolygonShape3D.new()
 	var points := PackedVector3Array()
-	for corner: Vector2 in CORNERS:
+	for corner in GigantWorldCore.get_contact_outline(kind):
 		for y: float in [-0.09, 0.20]:
 			points.append(Vector3(corner.x * size.x, y, corner.y * size.y))
 	shape.points = points

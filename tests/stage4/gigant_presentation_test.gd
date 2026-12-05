@@ -4,7 +4,6 @@ extends SceneTree
 
 const Sandbox = preload("res://scripts/main/main.gd")
 const Scene = preload("res://scenes/main/main.tscn")
-const FOOTPRINT_SHADER := preload("res://assets/shaders/gigant_footprint.gdshader")
 const TERRAIN_SHADER := preload("res://assets/shaders/gigant_terrain_clipmap.gdshader")
 const PHYSICS := 0
 const S0 := 1
@@ -226,12 +225,11 @@ func _check_giant_presentation() -> void:
 			shaken = shaken or absf(sandbox.camera.h_offset) > 0.0 or absf(sandbox.camera.v_offset) > 0.0
 		_expect(shaken, "a landing shakes the camera")
 		await _wait(func() -> bool: return is_zero_approx(sandbox.camera.h_offset), 200, "the shake decays")
-		# A contact on a loaded building swaps it for a pooled ruin in the same frame.
+		# A contact removes a loaded building from the live batch in the same frame.
 		var home := _find_loaded_building(sandbox)
 		if home.is_empty():
 			_expect(false, "a streamed building is available to crush")
 		else:
-			var before: int = int(world.city_renderer.get_stats().s0_ruins)
 			var site := Vector3(float(home.pos_wx) - float(home.chunk_x) * 64.0, 0.0,
 					float(home.pos_wz) - float(home.chunk_z) * 64.0)
 			_expect(core.submit_contact(0, 500, 0, home.chunk_x, home.chunk_z, site, 0.0),
@@ -239,9 +237,8 @@ func _check_giant_presentation() -> void:
 			var impacts := core.drain_impacts()
 			world.present_impacts(impacts)
 			world.soundscape.play_contact(impacts[0])
-			var after: Dictionary = world.city_renderer.get_stats()
-			_expect(int(after.s0_ruins) > before and not bool(world.city_renderer.lookup_building(home.id).get("exists", true)),
-					"a crushed building becomes a pooled ruin in the same frame")
+			_expect(core.is_destroyed(home.chunk_x, home.chunk_z, home.id) and not world.city_renderer.lookup_building(home.id).exists,
+					"a crushed building leaves the active batch in the same frame")
 			_expect(bool(world.city_renderer.verify_all_mappings().ok), "ruin and building pools stay consistent")
 
 	var centre: Dictionary = core.get_footprint(1)
@@ -341,16 +338,15 @@ func _check_giant_presentation() -> void:
 	_expect(bool(macro_outline.damage) and float(macro_outline.length_m) > 7000.0, "the macro outline is the damage stamp")
 	print("[presentation] relief 6400m=%.3f 51200m=%.3f" % [faded, world.terrain.get_relief_scale()])
 
-	# Descend: ruins and outlines of every scale are restored for the same region.
+	# Descend inside the macro footprint and recover the recorded clearing.
 	for tier in range(9, -1, -1):
 		await _change_tier(sandbox, -1, tier)
-	await _wait(func() -> bool: return _ring_settled(world, S0) and int(world.city_renderer.get_stats().s0_ruins) > 0, 900,
-			"ruins return after the descent")
+	await _wait(func() -> bool: return _ring_settled(world, S0), 900, "settle the close ring after the descent")
 	var restored: Dictionary = world.city_renderer.get_stats()
-	_expect(int(restored.s0_ruins) > 0 and not bool(world.city_renderer.lookup_building(target.id).exists) and
+	_expect(int(restored.s0_ruins) == 0 and not bool(world.city_renderer.lookup_building(target.id).exists) and
 			bool(world.city_renderer.verify_all_mappings().ok) and
 			int(core.get_stats().footprints) == int(core.get_stats().events),
-			"3D ruins come back and outlines of all scales stay stored")
+			"the macro footprint stays clear and outlines of all scales stay stored")
 	_expect(is_equal_approx(world.terrain.get_relief_scale(), 1.0), "relief returns after the descent")
 	sandbox.queue_free()
 	await process_frame
@@ -380,7 +376,7 @@ func _find_building(sandbox: Sandbox, require_loaded: bool) -> Dictionary:
 
 
 func _check_footprint_scales() -> void:
-	# 50 m, 400 m, 3,200 m and 51,200 m outlines share one draw and stay selectable.
+	# 50 m, 400 m, 3,200 m and 51,200 m outlines share the terrain surface.
 	var height := GigantTerrainHeight.new()
 	height.world_seed = 20261204
 	var city := GigantCityGenerator.new()
@@ -393,7 +389,7 @@ func _check_footprint_scales() -> void:
 	terrain.set_world_core(core)
 	var renderer := GigantFootprintRenderer.new()
 	root.add_child(renderer)
-	_expect(renderer.setup(FOOTPRINT_SHADER, 2048, 2.0), "footprint renderer setup")
+	_expect(renderer.setup(2048, 2.0), "footprint renderer setup")
 	renderer.set_terrain(terrain)
 	renderer.set_world_core(core)
 	# The outlines overlap near one place, as when a giant grows where it stands.
@@ -410,6 +406,23 @@ func _check_footprint_scales() -> void:
 	renderer.update_view(camera, pixels, viewport, 2000.0, 0, 0, Vector3.ZERO)
 	var low: Dictionary = renderer.get_stats()
 	_expect(int(low.visible_footprints) == 4, "all four scales draw together from 500 m (%d drawn)" % int(low.visible_footprints))
+	var ground := terrain.get_node("TerrainL0") as MeshInstance3D
+	var surface := ground.get_active_material(0) as ShaderMaterial
+	_expect(surface.get_shader_parameter("u_footprint_enabled") and renderer.get_child_count() == 0,
+			"marks are shaded on the terrain without a separate mesh")
+	terrain.set_camera_global(0, 0, Vector3(61.0, 0.0, 225.0))
+	renderer.update_view(camera, pixels, viewport, 2000.0, 0, 0, Vector3.ZERO)
+	var scrolled := renderer.get_stats()
+	_expect(scrolled.rebuilds == low.rebuilds + 1 and scrolled.visible_footprints == low.visible_footprints,
+			"the stamp index follows a scrolling terrain window")
+	var shift := Vector3(-64.0, 0.0, 64.0)
+	terrain.on_origin_shifted(shift)
+	camera.origin += shift
+	renderer.update_view(camera, pixels, viewport, 2000.0, 1, -1, Vector3.ZERO)
+	var rebased := renderer.get_stats()
+	_expect(rebased.rebuilds == scrolled.rebuilds + 1 and rebased.visible_cells == scrolled.visible_cells,
+			"rebasing republishes mark coordinates without changing their coverage")
+	terrain.on_origin_shifted(-shift)
 	camera = Transform3D(Basis(Vector3.RIGHT, -PI * 0.5), Vector3(60.0, 20000.0, 225.0))
 	renderer.update_view(camera, pixels, viewport, 200000.0, 0, 0, Vector3.ZERO)
 	var high: Dictionary = renderer.get_stats()

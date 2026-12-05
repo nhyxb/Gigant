@@ -6,6 +6,7 @@
 #include <godot_cpp/classes/multi_mesh.hpp>
 #include <godot_cpp/classes/multi_mesh_instance3d.hpp>
 #include <godot_cpp/classes/node3d.hpp>
+#include <godot_cpp/variant/aabb.hpp>
 #include <godot_cpp/variant/color.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/transform3d.hpp>
@@ -17,6 +18,7 @@
 
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace godot {
@@ -267,6 +269,7 @@ private:
 
 	// 活跃实例跟踪
 	std::unordered_map<int64_t, BuildingRecord> building_map;
+	std::unordered_set<int64_t> decoration_ids;
 	std::unordered_map<int64_t, LodTransition> lod_transitions;
 	int64_t lod_overlap_triangles = 0;
 	std::unordered_map<ChunkKey, std::vector<int64_t>, ChunkKeyHash> s0_chunk_buildings;
@@ -304,6 +307,8 @@ private:
 	void _add_bridge_refs(int64_t p_chunk_x, int64_t p_chunk_z, const Dictionary &p_city, bool p_is_s0);
 	void _release_bridge_refs(int64_t p_chunk_x, int64_t p_chunk_z, bool p_is_s0);
 	bool _remove_building(int64_t p_building_id);
+	bool _footprint_clears_mesh(const AABB &p_bounds, const Transform3D &p_pose) const;
+	void _clear_footprint_objects();
 	int64_t _ruin_pool_of(int64_t p_building_id) const;
 	void _place_ruin(int64_t p_id, double p_wx, double p_wz, const Vector3 &p_size, double p_orient_deg);
 	void _refresh_ruin_heights(const std::vector<int64_t> &p_ids);

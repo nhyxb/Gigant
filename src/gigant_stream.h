@@ -271,7 +271,7 @@ private:
 	ObjectID proxy_human;
 	RID proxy_human_rid;
 	int64_t proxy_x = 0, proxy_z = 0;
-	std::array<int16_t, PROXY_POINTS> proxy_heights{};
+	std::array<int32_t, PROXY_POINTS> proxy_heights{};
 	std::vector<RID> proxy_exceptions;
 	int64_t proxy_builds = 0;
 	int64_t proxy_shapes = 0;

@@ -1,6 +1,7 @@
 shader_type spatial;
 #include "res://assets/shaders/gigant_sky_color.gdshaderinc"
 #include "res://assets/shaders/gigant_city_surface_transition.gdshaderinc"
+#include "res://assets/shaders/gigant_footprint.gdshaderinc"
 // Heights and the ground mask use the same world-cell torus. The ground
 // mask is reconstructed after seam morphing; Vulkan linear repeat handles
 // interpolation between physical slots 128 and 0 on both renderers.
@@ -13,7 +14,7 @@ uniform sampler2D u_city_color_atlas : source_color, filter_linear_mipmap_anisot
 uniform vec4 u_city_atlas_sites[9];
 uniform int u_city_site_count = 0;
 uniform float u_city_color_blend = 0.0;
-uniform sampler2D u_surface_mask : filter_linear, repeat_enable; // RGBA8 129x129 (R:路网 G:城市硬化 B:河谷浅滩 A:0-0.45 区域废墟暗斑 / 0.55-1.0 翻土)
+uniform sampler2D u_surface_mask : filter_linear, repeat_enable; // RGBA8 129x129 (R:路网 G:城市硬化 B:河谷浅滩 A:接触压面覆盖)
 uniform sampler2D u_relief : filter_nearest, repeat_disable; // R32F 129x129 丘陵与山脊的起伏量（与高度同址）
 uniform float u_relief_scale = 1.0; // 观察高度越高，几何起伏越小；破坏深度不参与
 uniform vec2 u_relief_focus = vec2(0.0); // 保留完整起伏的近域中心（局部场景 XZ）
@@ -328,15 +329,27 @@ void fragment() {
 		NORMAL = normalize(mix(NORMAL, map_normal, city_detail.a * u_city_color_blend * 0.28));
 	}
 
-	// 5) 破坏着色（A 通道 * u_layer3_control.y）
-	//    0-0.45 区域废墟暗斑：冲击范围内坍塌建筑留下的尘灰。
-	//    0.55-1.0 翻土：脚印内被踩实的深色泥土，越深越暗。
-	float damage = surface.a * clamp(u_layer3_control.y, 0.0, 1.0);
-	float stain = smoothstep(0.02, 0.42, damage) * (1.0 - smoothstep(0.46, 0.60, damage));
-	float soil = smoothstep(0.46, 0.60, damage);
-	albedo = mix(albedo, u_urban_albedo * 0.58, stain * 0.85);
-	vec3 turned = mix(vec3(0.215, 0.158, 0.104), vec3(0.105, 0.074, 0.050), smoothstep(0.62, 1.0, damage));
-	albedo = mix(albedo, turned, soil * 0.38);
+	// Replace every surface layer inside the contact. Feather the exposed soil
+	// where the filtered texel is only partly covered.
+	float coverage = surface.a * clamp(u_layer3_control.y, 0.0, 1.0);
+	float soil = smoothstep(0.04, 0.50, coverage);
+	vec2 soil_world = u_macro_center + (v_grid - 64.0) * u_spacing;
+	float metres_per_pixel = max(fwidth(soil_world.x), fwidth(soil_world.y));
+	vec4 mark = vec4(0.0);
+	if (u_footprint_enabled && u_layer3_control.y > 0.0) {
+		float inside = 0.0;
+		mark = footprint_surface(v_world.xz, v_grid, metres_per_pixel, inside);
+		soil = max(soil, inside);
+	}
+	if (soil > 0.0) {
+		vec3 turned = mix(vec3(0.224, 0.160, 0.102), vec3(0.151, 0.101, 0.065), coverage);
+		float clods = (field(soil_world, 4.0, vec2(67, 19)) - 0.5) * (1.0 - smoothstep(0.8, 2.4, metres_per_pixel));
+		float grains = (field(soil_world, 0.5, vec2(3, 53)) - 0.5) * (1.0 - smoothstep(0.10, 0.30, metres_per_pixel));
+		float exposed = 0.75 + 0.25 * smoothstep(0.17, 0.47, 1.0 - world_n.y);
+		albedo = mix(albedo, turned * exposed * (1.0 + 0.34 * clods + 0.28 * grains), soil);
+		NORMAL = normalize(mix(NORMAL, (VIEW_MATRIX * vec4(world_n, 0.0)).xyz, soil));
+	}
+	albedo = mix(albedo, mark.rgb, mark.a);
 	if (u_shadow_strength > 0.001) {
 		vec3 rel = v_world - u_shadow_center;
 		vec2 uv = vec2(dot(rel, u_shadow_u), dot(rel, u_shadow_v)) + 0.5;
@@ -346,5 +359,5 @@ void fragment() {
 		}
 	}
 	ALBEDO = albedo * (1.0 - horizon);
-	ROUGHNESS = mix(0.94, 0.32, max(sea, water_w * (1.0 - curb_w)));
+	ROUGHNESS = mix(0.94, 0.32, max(sea, water_w * (1.0 - curb_w)) * (1.0 - soil));
 }

@@ -12,6 +12,8 @@
 
 namespace gigant {
 
+enum ContactKind { LEFT_FOOT, RIGHT_FOOT, SIT_DOWN };
+
 struct ChunkCoord {
 	int64_t x = 0;
 	int64_t z = 0;
@@ -27,23 +29,22 @@ struct ChunkHash {
 /// The same contact polygon is used for gameplay, regional masks and rim effects.
 struct ContactOutline {
 	struct Point { double x, z; };
-	static constexpr std::array<Point, 8> CORNERS = {{{-0.30, -0.5}, {0.30, -0.5},
-			{0.50, -0.29}, {0.50, 0.34}, {0.37, 0.50}, {-0.37, 0.50},
-			{-0.50, 0.34}, {-0.50, -0.29}}};
-	std::array<Point, 8> vertices;
+	using Vertices = std::array<Point, 14>;
+	static const Vertices &normalized(ContactKind p_kind);
+	Vertices vertices;
 	double left = 0.0, right = 0.0, top = 0.0, bottom = 0.0;
 
-	ContactOutline(double p_width, double p_length, double p_cos, double p_sin);
-	bool intersects_box(Point p_center, double p_half_x, double p_half_z) const;
+	ContactOutline(ContactKind p_kind, double p_width, double p_length, double p_cos, double p_sin);
+	bool intersects_box(Point p_center, double p_half_x, double p_half_z, double p_yaw = 0.0) const;
 	double square_coverage(Point p_center, double p_size) const;
 };
 
-// Version 3, stored once per accepted contact. Horizontal offsets are centimeters
+// Stored once per accepted contact. Horizontal offsets are centimeters
 // within a 64 m chunk and bearing is in 1/65536 turns. Every contact keeps its
 // vector outline (ADR-20 §4); from 800 m the same record is also the damage stamp.
-// Version 3 attenuates the depth of the taller tiers.
+// Version 6 keeps increasing the depth of large stamps above 12,800 m.
 struct MacroStamp {
-	static constexpr uint32_t RULE_VERSION = 3;
+	static constexpr uint32_t RULE_VERSION = 6;
 	uint64_t id;
 	ChunkCoord chunk;
 	uint16_t offset_x_cm, offset_z_cm, bearing;
@@ -56,18 +57,15 @@ struct MacroStamp {
 	double z() const { return double(chunk.z) * 64.0 + offset_z_cm * 0.01; }
 	double index_radius() const;
 	double outline_radius() const { return std::hypot(width, length) * 0.5; }
-	ContactOutline outline() const { return ContactOutline(width, length, cos_yaw, sin_yaw); }
+	ContactOutline outline() const { return ContactOutline(ContactKind(kind), width, length, cos_yaw, sin_yaw); }
 	double yaw() const { return bearing * (6.2831853071795864769 / 65536.0); }
-	int16_t height_cm(double wx, double wz) const;
+	int32_t height_cm(double wx, double wz) const;
 };
 
 class WorldCore;
 
 /// Depression depth follows the linear stage 4 values up to this scale (800 m).
 constexpr double DEPTH_LINEAR_SCALE = 16.0;
-/// Depth of the taller tiers grows with the square root of the scale and stops at
-/// the former linear depth of 3,200 m, well inside the signed centimetre range.
-constexpr double DEPTH_CAP_SCALE = 64.0;
 
 /// Depth in metres of a foot or seat contact by a giant of the given height.
 double contact_depth(double p_height, bool p_sitting);
@@ -114,7 +112,7 @@ public:
 
 	const ChunkDelta *find(ChunkCoord key) const;
 	bool is_destroyed(ChunkCoord key, uint64_t id) const;
-	int16_t height_cm(int64_t wx, int64_t wz) const;
+	int32_t height_cm(int64_t wx, int64_t wz) const;
 	double sample(double wx, double wz) const;
 	size_t size() const { return chunks.size(); }
 	size_t macro_count() const { return damage_stamps; }
@@ -129,9 +127,10 @@ public:
 	template <typename Visitor>
 	void for_each_stamp_near(double p_wx, double p_wz, double p_spacing, Visitor visit) const;
 	float footprint_coverage(double p_wx, double p_wz, double p_spacing) const;
-	static int16_t height_profile_cm(double dx, double dz, double a, double b,
+	bool footprint_overlaps(double p_wx, double p_wz, double p_half_x, double p_half_z, double p_yaw) const;
+	static int32_t height_profile_cm(double dx, double dz, double a, double b,
 			double c, double s, double depth);
-	static int16_t combine_height(int16_t a, int16_t b);
+	static int32_t combine_height(int32_t a, int32_t b);
 
 private:
 	friend class WorldCore;
@@ -155,15 +154,14 @@ private:
 
 template <typename Visitor>
 void MemoryDeltaStore::for_each_stamp_near(double p_wx, double p_wz, double p_spacing, Visitor visit) const {
-	const double reach = widest_reach;
-	if (stamps.empty() || reach == 0.0) {
+	if (stamps.empty()) {
 		return;
 	}
 	const double half = p_spacing * 0.5;
-	const ChunkCoord lo{int64_t(std::floor((p_wx - half - reach) / SIDE)),
-			int64_t(std::floor((p_wz - half - reach) / SIDE))};
-	const ChunkCoord hi{int64_t(std::floor((p_wx + half + reach) / SIDE)),
-			int64_t(std::floor((p_wz + half + reach) / SIDE))};
+	// Stamps are indexed in every bucket their bounds touch, so visit just the
+	// buckets touched by the query square.
+	const ChunkCoord lo{int64_t(std::floor((p_wx - half) / SIDE)), int64_t(std::floor((p_wz - half) / SIDE))};
+	const ChunkCoord hi{int64_t(std::floor((p_wx + half) / SIDE)), int64_t(std::floor((p_wz + half) / SIDE))};
 	const auto merge = [&](const std::vector<uint64_t> &ids) {
 		for (uint64_t id : ids) {
 			const MacroStamp &stamp = stamps.at(id);

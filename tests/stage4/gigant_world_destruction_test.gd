@@ -34,9 +34,10 @@ func _run() -> void:
 	_expect(city.setup(SEED, height), "city baseline")
 	_expect(quality.load_from_file("res://data/profiles/gigant_profile_android.json"), "Android baseline")
 	_check_extended_tiers()
-	_check_depth_attenuation()
+	_check_depth_scaling()
 	_check_giant_grounding()
 	_check_sound()
+	_check_contact_shapes()
 	await _check_contact_scope()
 	await _check_streaming_and_destruction()
 	await _check_physics()
@@ -112,17 +113,19 @@ func _center_depth(core: GigantWorldCore, kind: int, token: int, tier: int, wx: 
 	return core.height_delta(wx, 0.0)
 
 
-func _check_depth_attenuation() -> void:
-	# ADR-20 实施约定：800 m 以内线性，其上按体型的平方根增长，12,800 m 起封顶于原 3,200 m 档的线性值。
+func _check_depth_scaling() -> void:
 	var core := _authority()
-	var expected := {3: 12.4, 4: 24.8, 5: 35.07, 6: 49.6, 7: 70.14, 8: 99.2, 11: 99.2}
-	for tier: int in expected:
-		var depth := -_center_depth(core, LEFT, tier + 1, tier, -65536.0 * (tier + 1))
-		_expect(absf(depth - float(expected[tier])) < 0.02, "%.0f m foot depth is %.2f m" %
-				[50.0 * pow(2.0, tier), depth])
-	var seat := -_center_depth(core, SEAT, 90, 10, 65536.0)
-	_expect(absf(seat - 153.6) < 0.02, "51,200 m seat stops at 153.6 m, far from the centimetre limit (%.2f m)" % seat)
-	print("[stage4] attenuated depths ", expected.values(), " seat_51km=", seat)
+	var foot_depths := [1.55, 3.1, 6.2, 12.4, 24.8, 35.07, 49.6, 70.14, 99.2, 140.29, 198.4, 280.58]
+	var seat_depths := [2.4, 4.8, 9.6, 19.2, 38.4, 54.31, 76.8, 108.61, 153.6, 217.22, 307.2, 434.45]
+	var foot := 0.0
+	var seat := 0.0
+	for tier in range(GigantGiantSimulation.MAX_TIER + 1):
+		var wx := 65536.0 * (tier + 1)
+		foot = -_center_depth(core, LEFT, tier + 1, tier, -wx)
+		seat = -_center_depth(core, SEAT, tier + 1, tier, wx)
+		_expect(absf(foot - foot_depths[tier]) < 0.005 and absf(seat - seat_depths[tier]) < 0.005,
+				"tier %d deepens the foot to %.2f m and the seat to %.2f m" % [tier, foot_depths[tier], seat_depths[tier]])
+	print("[stage4] maximum foot depth=%.2f m seat depth=%.2f m" % [foot, seat])
 
 
 func _root_gap(giant: GigantGiantSimulation, core: GigantWorldCore) -> float:
@@ -217,6 +220,25 @@ func _find_buildings() -> Dictionary:
 	return {}
 
 
+func _check_contact_shapes() -> void:
+	var core := _authority()
+	var profile := GigantGiantSimulation.get_profile(2)
+	var left := GigantWorldCore.get_contact_outline(LEFT)
+	var right := GigantWorldCore.get_contact_outline(RIGHT)
+	_expect(left.size() == right.size() and left.size() > 8, "both soles use the detailed sole outline")
+	for i in left.size():
+		var other := right[right.size() - 1 - i]
+		_expect(other.is_equal_approx(Vector2(-left[i].x, left[i].y)), "soles are mirrored with the same winding")
+	var toe := Vector3(-0.31 * profile.foot_width_m, 0.0, -0.48 * profile.foot_length_m)
+	var contact := Transform3D(Basis(Vector3.UP, 0.62), Vector3(4.0, 0.0, -11.0))
+	_expect(core.contact_hits_human(LEFT, 2, contact, contact * toe, 0.0) and
+			not core.contact_hits_human(RIGHT, 2, contact, contact * toe, 0.0), "the rotated toes strike on opposite sides")
+	var hip := Vector3(0.35 * profile.seat_width_m, 0.0, -0.38 * profile.seat_length_m)
+	var knee := Vector3(hip.x, 0.0, -hip.z)
+	_expect(core.contact_hits_human(SEAT, 2, contact, contact * hip, 0.0) and
+			not core.contact_hits_human(SEAT, 2, contact, contact * knee, 0.0), "the seat widens at the hips and narrows towards the knees")
+
+
 func _check_contact_scope() -> void:
 	var fixtures := _find_buildings()
 	_expect(not fixtures.is_empty(), "building fixture for isolated contact scopes")
@@ -295,7 +317,8 @@ func _check_streaming_and_destruction() -> void:
 
 	core = _authority()
 	var anchor: Dictionary = fixtures.anchor
-	var start := _coordinate(anchor.anchor_wx, anchor.anchor_wz)
+	# Start the remote walk in a residential block so a sole crosses an actual lot.
+	var start := _coordinate(home.pos_wx, home.pos_wz)
 	var player := _coordinate(anchor.anchor_wx, anchor.anchor_wz - 10000.0)
 	var linux := GigantQualityProfile.new()
 	_expect(linux.load_from_file("res://data/profiles/gigant_profile_linux.json"), "Linux quality profile")
@@ -484,6 +507,31 @@ func _check_physics() -> void:
 	_expect(stats.physics_map_writes == baseline_writes and stats.physics_map_overwrites == 0, "HeightMapShape3D stays static")
 	print("[stage4] convex hulls=", hulls, " descent_m=", deepest, " patch builds=", stats.footprint_proxy_builds,
 			" map_data overwrites=", stats.physics_map_overwrites)
+	# Above the old signed 16-bit limit, the Clipmap and Jolt still use the same pit floor.
+	var terrain := GigantTerrain.new()
+	root.add_child(terrain)
+	terrain.setup(SEED, TERRAIN_SHADER, height, 3, 0, 0, Vector3.ZERO)
+	terrain.set_world_core(core)
+	_expect(_submit(core, SEAT, 1, GigantGiantSimulation.MAX_TIER, 0, 0), "largest seat overlaps the small sole")
+	_expect(terrain.apply_crater_changes(core.drain_impacts()) > 0, "the deep stamp updates loaded Clipmap tiles")
+	terrain.flush_surface_control()
+	var floor_height := height.sample_world_base(0, 0) - 434.45
+	_expect(absf(terrain.surface_height(0, 0) - floor_height) < 0.001, "the Clipmap reaches the full seat depth")
+	# Probe the interior of one terrain triangle rather than a shared hull vertex.
+	var probe := Vector3(0.3, terrain.surface_height(0.3, 0.6), 0.6)
+	terrain.update_horizon(10000.0, false)
+	var level := terrain.get_node("TerrainL0") as MeshInstance3D
+	_expect(terrain.get_base_level() > 0 and level.custom_aabb.position.y < floor_height,
+			"terrain culling bounds contain the deep floor after switching levels")
+	human.position = probe + Vector3.UP * 0.05
+	stream.update_footprint_proxy(human)
+	await physics_frame
+	await physics_frame
+	var ray := PhysicsRayQueryParameters3D.create(probe + Vector3.UP * 2, probe - Vector3.UP * 2, 4)
+	var hit := human.get_world_3d().direct_space_state.intersect_ray(ray)
+	_expect(not hit.is_empty() and absf(hit.position.y - probe.y) < 0.005, "Jolt finds the same deep pit floor (expected %s, got %s)" %
+			[probe, hit.get("position", "no hit")])
+	terrain.queue_free()
 	human.queue_free()
 	stream.queue_free()
 	await process_frame

@@ -38,6 +38,7 @@ func _run() -> void:
 	var count := 0
 	var decks := 0
 	var tilted: Dictionary = {}
+	var trees: Array[Dictionary] = []
 	var proxy_good := false
 	for z in range(first.y, last.y + 1):
 		for x in range(first.x, last.x + 1):
@@ -45,6 +46,8 @@ func _run() -> void:
 			for prop: Dictionary in chunk.decorations:
 				if prop.archetype == 1051:
 					decks += 1
+				if prop.archetype in [1046, 1047] and Vector2(prop.pos_wx, prop.pos_wz).distance_to(at) < 360.0:
+					trees.append(prop)
 			for b: Dictionary in chunk.buildings:
 				_check(floori(b.pos_wx / SIDE) == x and floori(b.pos_wz / SIDE) == z, "64 m owner")
 				var offset := Vector2(b.pos_wx, b.pos_wz) - Vector2(center)
@@ -89,20 +92,68 @@ func _run() -> void:
 		var duplicate := world.city.generate_chunk(tilted.chunk_x, tilted.chunk_z)
 		_check(var_to_bytes(mount) == var_to_bytes(duplicate), "repeat generation is byte-identical")
 		_check_lod_transition(world.city_renderer, tilted, target)
-		world.authority.submit_contact(1, 301, 3, tilted.chunk_x, tilted.chunk_z, target, 0.0)
+		world.authority.submit_contact(1, 301, 2, tilted.chunk_x, tilted.chunk_z, target, 0.0)
 		var impacts := world.authority.drain_impacts()
 		world.city_renderer.apply_destruction(impacts)
 		_check(world.authority.is_destroyed(tilted.chunk_x, tilted.chunk_z, tilted.id), "rotated authored lot is destroyable")
 		_check(world.city_renderer.verify_all_mappings().ok, "destruction removes both slots of a transitioning lot")
 		world.city_renderer.on_s0_chunk_unloaded(tilted.chunk_x, tilted.chunk_z)
-		world.city_renderer.on_s0_chunk_loaded(tilted.chunk_x, tilted.chunk_z, mount)
-		_check(not world.city_renderer.lookup_building(tilted.id).exists and world.city_renderer.get_stats().s0_ruins > 0,
-				"reloading the same lot retains destruction")
+		var ruins_before: int = world.city_renderer.get_stats().s0_ruins
+		world.city_renderer.on_s0_chunk_loaded(tilted.chunk_x, tilted.chunk_z, {"buildings": [tilted]})
+		_check(not world.city_renderer.lookup_building(tilted.id).exists and world.city_renderer.get_stats().s0_ruins == ruins_before,
+				"reloading a lot under the center of the sole adds neither a building nor rubble")
+		world.city_renderer.on_s0_chunk_unloaded(tilted.chunk_x, tilted.chunk_z)
 		_check(world.city_renderer.verify_all_mappings().ok, "MultiMesh mappings remain consistent")
+	_check_footprint_clearance(world, trees)
 	print("[authored-city] module=%d spawn=%s s1=%s failures=%d" % [count, at, proxy_good, failures])
 	scene.queue_free()
 	await process_frame
 	quit(1 if failures else 0)
+
+
+func _check_footprint_clearance(world: Node, trees: Array[Dictionary]) -> void:
+	_check(trees.size() >= 2, "the production city has trees near spawn")
+	if trees.size() < 2:
+		return
+	var tree := trees[0]
+	var center := Vector2(tree.pos_wx, tree.pos_wz)
+	var outside := {}
+	for other in trees:
+		var distance := center.distance_to(Vector2(other.pos_wx, other.pos_wz))
+		if distance > 24.0 and distance < 62.0:
+			outside = other
+			break
+	_check(not outside.is_empty(), "there is another tree outside the sole near the fixture")
+	if outside.is_empty():
+		return
+	var renderer: GigantCityRenderer = world.city_renderer
+	var payloads := {}
+	for prop in [tree, outside]:
+		var chunk := Vector2i(prop.chunk_x, prop.chunk_z)
+		if not payloads.has(chunk):
+			payloads[chunk] = {"buildings": [], "decorations": []}
+		payloads[chunk].decorations.append(prop)
+	for chunk: Vector2i in payloads:
+		renderer.on_s0_chunk_loaded(chunk.x, chunk.y, payloads[chunk])
+	_check(renderer.lookup_building(tree.id).exists and renderer.lookup_building(outside.id).exists,
+			"both decorations are mounted before contact")
+	var offset := Vector3(fposmod(center.x, SIDE), tree.base_h, fposmod(center.y, SIDE))
+	var terrain: GigantTerrain = world.terrain
+	terrain.set_camera_global(tree.chunk_x, tree.chunk_z, offset)
+	_check(world.authority.submit_contact(0, 302, 2, tree.chunk_x, tree.chunk_z, offset, 0.37), "rotated 200 m step commits")
+	world.present_impacts(world.authority.drain_impacts())
+	var slot := Vector2i(center.round())
+	var sole := terrain.read_surface_slot(0, GigantTerrain.slot_index(slot.x), GigantTerrain.slot_index(slot.y))
+	var street := terrain.read_surface_slot(0, GigantTerrain.slot_index(slot.x + 32), GigantTerrain.slot_index(slot.y))
+	_check(sole.a == 1.0 and street.a == 0.0, "ground coverage is opaque at the sole and clear beyond it")
+	_check(not renderer.lookup_building(tree.id).exists and renderer.lookup_building(outside.id).exists,
+			"the rotated step clears its tree and preserves the tree outside")
+	for chunk: Vector2i in payloads:
+		renderer.on_s0_chunk_unloaded(chunk.x, chunk.y)
+		renderer.on_s0_chunk_loaded(chunk.x, chunk.y, payloads[chunk])
+	_check(not renderer.lookup_building(tree.id).exists and renderer.lookup_building(outside.id).exists,
+			"streaming the chunks back preserves both sides of the footprint")
+	_check(renderer.verify_all_mappings().ok, "clearing decorations preserves the active slots")
 
 
 func _check_lod_transition(renderer: GigantCityRenderer, building: Dictionary, target: Vector3) -> void:

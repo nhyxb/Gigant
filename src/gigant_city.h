@@ -21,11 +21,11 @@ namespace godot {
 ///
 /// 五层管线（全部无状态纯函数，零 Godot 场景树节点依赖——设计文档 §二 L1 行；
 /// 可被 GigantStreamScheduler 后台线程安全调用）：
-///   * L1 大区域（16384 m 格 ∈10–50 km）：城市聚落锚点；与宏观河谷浅滩正联动
+///   * L1 大区域（12288 m 格）：城市聚落锚点；与宏观河谷浅滩正联动
 ///     （浅滩平地概率加成）、深河道/过陡山坡/远域山脊避让（ADR-16 §4）；
 ///   * L2 区域交通（≤24000 m）：城市间轴对齐 L 形主干走廊 + 跨河桥梁锚点
 ///     （阶段 3 巨人漫游引导预留数据；ADR-16 §5）；
-///   * L3 城市功能分区（直径 1.28–5.12 km ∈1–6 km）：CBD/商业/住宅/工业/郊野
+///   * L3 城市功能分区（名义直径约 4.10–7.68 km）：CBD/商业/住宅/工业/郊野
 ///     五类，8 扇区径向扰动打破正圆（ADR-16 §6）；
 ///   * L4 街区与路网（128 m 街区 ∈64–256 m）：街道段/十字路口隐式路网 +
 ///     每街区独立 2 m 量化阶梯台地（不把城市压成超平坦）+ 16×16 @4 m
@@ -46,27 +46,32 @@ class GigantCityGenerator : public RefCounted {
 
 public:
 	// ---- 版本号（ADR-16 §3；变更必须递增，旧版本语义永不原地修改）----
-	static constexpr int64_t CITY_ALGORITHM_VERSION = 1; ///< 五层管线形态/阈值版本
-	static constexpr int64_t BUILDING_ID_VERSION = 1; ///< 永久建筑 ID 哈希域版本
+	static constexpr int64_t LEGACY_CITY_ALGORITHM_VERSION = 3;
+	static constexpr int64_t CITY_ALGORITHM_VERSION = 4; ///< 五层管线形态/阈值版本
+	static constexpr int64_t LEGACY_BUILDING_ID_VERSION = 1;
+	static constexpr int64_t BUILDING_ID_VERSION = 2; ///< 永久建筑 ID 哈希域版本
 
 	// ---- 层尺度（ADR-16 §2）----
-	static constexpr int64_t L1_CELL_M = 16384; ///< L1 大区域格（∈10–50 km）
+	static constexpr int64_t L1_CELL_M = 12288; ///< L1 大区域格（∈10–50 km）
 	static constexpr int64_t BLOCK_M = 128; ///< L4 街区格（∈64–256 m）
 	static constexpr int64_t SURFACE_N = 16; ///< 地表控制 16×16 @4 m/区块
 	static constexpr double SURFACE_STEP_M = 4.0;
 
 	// ---- L1 锚点阈值（ADR-16 §4）----
-	static constexpr double ANCHOR_P_BASE = 0.55; ///< 基准存在概率（地形校验后有效密度 ~1/3 格）
-	static constexpr double ANCHOR_P_SHALLOW_BONUS = 0.25; ///< 河谷浅滩加成
+	static constexpr double ANCHOR_P_BASE = 0.80; ///< 基准存在概率，锚点仍需通过地形校验
+	static constexpr double ANCHOR_P_SHALLOW_BONUS = 0.20; ///< 河谷浅滩加成
+	static constexpr int ANCHOR_SITE_ATTEMPTS = 3;
 	static constexpr double ANCHOR_SHALLOW_LO = -1.2; ///< 浅滩带下界（river 下切）
 	static constexpr double ANCHOR_SHALLOW_HI = -0.15; ///< 浅滩带上界
 	static constexpr double ANCHOR_RIVER_REJECT_M = -1.2; ///< 深河道禁城
 	static constexpr double ANCHOR_MAX_GRADE = 0.15; ///< 过陡山坡禁城（±128 m）
 	static constexpr double ANCHOR_RIDGE_REJECT_M = 180.0; ///< 山脊线带避让（ridge 层门控外
 	/// 全场 0–250 m，仅脊线带 ≥180 m 拒绝；山坡缓坡由坡度校验把关，防止双重过滤）
-	static constexpr double ANCHOR_JITTER_MAX_M = 5632.0; ///< 8192 − R_max：城市不出格
-	static constexpr double CITY_R_MIN_M = 640.0; ///< 城市半径下限
-	static constexpr double CITY_R_SPAN_M = 1920.0; ///< 城市半径跨度（上限 2560）
+	static constexpr double CITY_R_MIN_M = 2048.0; ///< 城市半径下限
+	static constexpr double CITY_R_SPAN_M = 1792.0; ///< 城市半径跨度（上限 3840）
+	static constexpr double CITY_GRADING_EDGE = 1.25; ///< 整地过渡的最远半径
+	static constexpr int64_t ANCHOR_JITTER_MAX_M =
+			L1_CELL_M / 2 - int64_t(CITY_GRADING_EDGE * (CITY_R_MIN_M + CITY_R_SPAN_M));
 
 	// ---- L2 走廊阈值（ADR-16 §5）----
 	static constexpr double CORRIDOR_MAX_LEN_M = 24000.0; ///< 连接距离上限
@@ -81,6 +86,8 @@ public:
 	static constexpr double ZONE_R_RESIDENTIAL = 0.70;
 	static constexpr double ZONE_R_INDUSTRIAL = 0.92;
 	static constexpr double ZONE_SECTOR_BIAS = 0.18;
+	static_assert(CITY_GRADING_EDGE * (1.0 - ZONE_SECTOR_BIAS) >= 1.0);
+	static_assert(ANCHOR_JITTER_MAX_M > 0);
 
 	// ---- L4 街区阈值（ADR-16 §7）----
 	static constexpr double BLOCK_RIVER_REJECT_M = -0.8; ///< 河道禁建
@@ -101,6 +108,7 @@ public:
 	static constexpr int64_t CAT_COMMERCIAL = 1;
 	static constexpr int64_t CAT_INDUSTRIAL = 2;
 	static constexpr int64_t CAT_CBD = 3;
+	static constexpr int64_t FAR_LOT_STRIDE = 7;
 
 	GigantCityGenerator();
 	~GigantCityGenerator() override;
@@ -121,6 +129,7 @@ public:
 		uint64_t id;
 		double x, z, width, depth, height, base_y;
 		int64_t durability, category, floors;
+		double heading_deg = 0.0;
 	};
 	// Lifetime is one L1 query. Buildings are generated from their 64 m owner bucket.
 	class BuildingQuery;
@@ -141,6 +150,9 @@ public:
 
 	/// 配置统计（无生成计数——生成路径 const 无共享可变态，线程安全合同）。
 	Dictionary get_stats() const;
+	Vector3 sample_layout_surface(double p_x, double p_z) const;
+	std::vector<GigantTerrainHeight::CityAnchor> layout_sites(int64_t p_chunk_x, int64_t p_chunk_z) const;
+	bool uses_city_layout() const { return height.is_valid() && height->get_city_layout(); }
 
 	// ---- 常量查询（测试交叉核对 ADR-16 阈值）----
 	static int64_t get_city_algorithm_version();
@@ -153,13 +165,7 @@ public:
 
 private:
 	/// 城市锚点（L1 校验通过后成立；ADR-16 §4）。
-	struct CityAnchor {
-		int64_t l1_x = 0;
-		int64_t l1_z = 0;
-		int64_t ax = 0; ///< 锚点世界坐标（整数米）
-		int64_t az = 0;
-		double radius = 0.0;
-	};
+	using CityAnchor = GigantTerrainHeight::CityAnchor;
 
 	/// L2 走廊（A → 角点 → B 的 L 形折线；ADR-16 §5）。
 	struct Corridor {
@@ -176,6 +182,12 @@ private:
 
 	Dictionary _generate_chunk(int64_t p_chunk_x, int64_t p_chunk_z, std::vector<Building> *p_buildings_only,
 			const std::vector<CityAnchor> *p_region = nullptr) const;
+
+	void _authored_buildings(int64_t p_chunk_x, int64_t p_chunk_z, const std::vector<CityAnchor> &p_cities,
+			std::vector<Building> *p_logic, Array &r_buildings, Array &r_decorations, Array &r_proxies,
+			int64_t (&r_categories)[4]) const;
+	gigant::CityLayout::Surface _authored_surface(const std::vector<CityAnchor> &p_cities, double p_x, double p_z) const;
+	const CityAnchor *_layout_anchor(const std::vector<CityAnchor> &p_cities, double p_x, double p_z) const;
 
 	// ---- L1 ----
 	/// L1 格锚点判定（存在性 + 禁建校验）；不存在时 exists=false。

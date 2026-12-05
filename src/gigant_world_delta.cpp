@@ -1,14 +1,40 @@
 #include "gigant_world_delta.h"
 
+#include "gigant_city_layout.h"
+
 #include <algorithm>
 #include <cmath>
-#include <limits>
 
 namespace gigant {
 
-ContactOutline::ContactOutline(double p_width, double p_length, double p_cos, double p_sin) {
-	for (size_t i = 0; i < CORNERS.size(); ++i) {
-		const auto &corner = CORNERS[i];
+const ContactOutline::Vertices &ContactOutline::normalized(ContactKind p_kind) {
+	// Both outlines wind counterclockwise. The shoe points towards local -Z;
+	// the broader rear of the seat is also at -Z, with the legs towards +Z.
+	static constexpr Vertices left{{
+			{-0.29, -0.50}, {0.22, -0.50}, {0.38, -0.455}, {0.47, -0.38}, {0.50, -0.26}, {0.47, -0.08},
+			{0.35, 0.38}, {0.28, 0.47}, {0.16, 0.50}, {-0.17, 0.50}, {-0.28, 0.47}, {-0.34, 0.37},
+			{-0.50, -0.23}, {-0.44, -0.42},
+	}};
+	static constexpr Vertices right = [] {
+		Vertices mirrored{};
+		for (size_t i = 0; i < left.size(); ++i) {
+			const Point source = left[left.size() - 1 - i];
+			mirrored[i] = {-source.x, source.z};
+		}
+		return mirrored;
+	}();
+	static constexpr Vertices seat{{
+			{-0.16, -0.50}, {0.16, -0.50}, {0.34, -0.45}, {0.46, -0.34}, {0.50, -0.18}, {0.47, 0.06},
+			{0.34, 0.34}, {0.14, 0.50}, {-0.14, 0.50}, {-0.34, 0.34}, {-0.47, 0.06}, {-0.50, -0.18},
+			{-0.46, -0.34}, {-0.34, -0.45},
+	}};
+	return p_kind == SIT_DOWN ? seat : (p_kind == RIGHT_FOOT ? right : left);
+}
+
+ContactOutline::ContactOutline(ContactKind p_kind, double p_width, double p_length, double p_cos, double p_sin) {
+	const Vertices &corners = normalized(p_kind);
+	for (size_t i = 0; i < corners.size(); ++i) {
+		const Point &corner = corners[i];
 		const double x = corner.x * p_width;
 		const double z = corner.z * p_length;
 		const Point p{x * p_cos + z * p_sin, z * p_cos - x * p_sin};
@@ -20,7 +46,22 @@ ContactOutline::ContactOutline(double p_width, double p_length, double p_cos, do
 	}
 }
 
-bool ContactOutline::intersects_box(Point center, double hw, double hd) const {
+bool ContactOutline::intersects_box(Point center, double hw, double hd, double yaw) const {
+	if (yaw != 0.0) {
+		const double c = std::cos(yaw);
+		const double s = std::sin(yaw);
+		const auto unrotate = [=](Point p) { return Point{p.x * c - p.z * s, p.z * c + p.x * s}; };
+		ContactOutline local = *this;
+		local.left = local.right = local.top = local.bottom = 0.0;
+		for (Point &point : local.vertices) {
+			point = unrotate(point);
+			local.left = std::min(local.left, point.x);
+			local.right = std::max(local.right, point.x);
+			local.top = std::min(local.top, point.z);
+			local.bottom = std::max(local.bottom, point.z);
+		}
+		return local.intersects_box(unrotate(center), hw, hd);
+	}
 	if (center.x + hw < left || center.x - hw > right ||
 			center.z + hd < top || center.z - hd > bottom) {
 		return false;
@@ -39,12 +80,27 @@ bool ContactOutline::intersects_box(Point center, double hw, double hd) const {
 
 double ContactOutline::square_coverage(Point center, double size) const {
 	const double half = size * 0.5;
-	if (!intersects_box(center, half, half)) {
+	if (center.x + half < left || center.x - half > right || center.z + half < top || center.z - half > bottom) {
 		return 0.0;
+	}
+	bool square_inside = true;
+	for (size_t i = 0; i < vertices.size(); ++i) {
+		const Point a = vertices[i];
+		const Point b = vertices[(i + 1) % vertices.size()];
+		const Point inward{a.z - b.z, b.x - a.x};
+		const double offset = (center.x - a.x) * inward.x + (center.z - a.z) * inward.z;
+		const double reach = half * (std::abs(inward.x) + std::abs(inward.z));
+		if (offset + reach < 0.0) {
+			return 0.0;
+		}
+		square_inside &= offset >= reach;
+	}
+	if (square_inside) {
+		return 1.0;
 	}
 	// Clip the convex outline against the four texel edges. A partial square
 	// retains its actual covered area even when its centre misses the footprint.
-	std::array<Point, 12> clipped, scratch;
+	std::array<Point, Vertices{}.size() + 4> clipped, scratch;
 	std::copy(vertices.begin(), vertices.end(), clipped.begin());
 	size_t count = vertices.size();
 	const auto clip = [&](auto signed_distance) {
@@ -85,15 +141,21 @@ double ContactOutline::square_coverage(Point center, double size) const {
 
 double MacroStamp::index_radius() const {
 	// Preserve the original narrow raised terrain rim and the building query margin.
-	return std::max(outline_radius(), std::max(width, length) * 0.60) + 33.0;
+	return std::max(outline_radius(), std::max(width, length) * 0.60) + CityLayout::MAX_BUILDING_REACH;
 }
 
-int16_t MacroStamp::height_cm(double wx, double wz) const {
+double contact_depth(double p_height, bool p_sitting) {
+	const double scale = p_height / 50.0;
+	const double effective = scale <= DEPTH_LINEAR_SCALE ? scale : std::sqrt(DEPTH_LINEAR_SCALE * scale);
+	return (p_sitting ? 2.4 : 1.55) * effective;
+}
+
+int32_t MacroStamp::height_cm(double wx, double wz) const {
 	return MemoryDeltaStore::height_profile_cm(wx - x(), wz - z(), width * 0.60,
-			length * 0.60, cos_yaw, sin_yaw, (kind == 2 ? 2.4 : 1.55) * height / 50.0);
+			length * 0.60, cos_yaw, sin_yaw, contact_depth(height, kind == SIT_DOWN));
 }
 
-int16_t MemoryDeltaStore::height_profile_cm(double dx, double dz, double a, double b,
+int32_t MemoryDeltaStore::height_profile_cm(double dx, double dz, double a, double b,
 		double c, double s, double depth) {
 	const double u = (dx * c - dz * s) / a;
 	const double v = (dx * s + dz * c) / b;
@@ -103,11 +165,10 @@ int16_t MemoryDeltaStore::height_profile_cm(double dx, double dz, double a, doub
 	}
 	const double profile = r2 < 0.81 ? -(1.0 - r2 / 0.81) * (1.0 - r2 / 0.81) :
 			0.06 * (r2 - 0.81) * (1.0 - r2) / (0.095 * 0.095);
-	return int16_t(std::clamp(std::lround(profile * depth * 100.0),
-			long(std::numeric_limits<int16_t>::min()), long(std::numeric_limits<int16_t>::max())));
+	return int32_t(std::lround(profile * depth * 100.0));
 }
 
-int16_t MemoryDeltaStore::combine_height(int16_t a, int16_t b) {
+int32_t MemoryDeltaStore::combine_height(int32_t a, int32_t b) {
 	return a < 0 || b < 0 ? std::min(a, b) : std::max(a, b);
 }
 
@@ -222,6 +283,17 @@ float MemoryDeltaStore::footprint_coverage(double p_wx, double p_wz, double p_sp
 	return float(coverage);
 }
 
+bool MemoryDeltaStore::footprint_overlaps(double p_wx, double p_wz, double p_half_x, double p_half_z,
+		double p_yaw) const {
+	bool overlaps = false;
+	for_each_stamp_near(p_wx, p_wz, 2.0 * std::hypot(p_half_x, p_half_z), [&](const MacroStamp &stamp) {
+		if (!overlaps) {
+			overlaps = stamp.outline().intersects_box({p_wx - stamp.x(), p_wz - stamp.z()}, p_half_x, p_half_z, p_yaw);
+		}
+	});
+	return overlaps;
+}
+
 const MemoryDeltaStore::ChunkDelta *MemoryDeltaStore::find(ChunkCoord key) const {
 	const auto it = chunks.find(key);
 	return it == chunks.end() ? nullptr : &it->second;
@@ -232,12 +304,12 @@ bool MemoryDeltaStore::is_destroyed(ChunkCoord key, uint64_t id) const {
 	return chunk && chunk->destroyed.count(id);
 }
 
-int16_t MemoryDeltaStore::height_cm(int64_t wx, int64_t wz) const {
+int32_t MemoryDeltaStore::height_cm(int64_t wx, int64_t wz) const {
 	const auto local_x = int((wx % SIDE + SIDE) % SIDE);
 	const auto local_z = int((wz % SIDE + SIDE) % SIDE);
 	const ChunkCoord key{(wx - local_x) / SIDE, (wz - local_z) / SIDE};
 	const auto *chunk = find(key);
-	int16_t result = chunk && chunk->heights ? (*chunk->heights)[local_z * SIDE + local_x] : 0;
+	int32_t result = chunk && chunk->heights ? (*chunk->heights)[local_z * SIDE + local_x] : 0;
 	for (const auto *stamp : macro_candidates(key)) {
 		result = combine_height(result, stamp->height_cm(double(wx), double(wz)));
 	}

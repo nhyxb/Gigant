@@ -130,7 +130,7 @@
    > 64 m 的层不经过 `sample_global_2d` 的 [1,64] m 格点限制，改以 int64 世界格点 + double 小数
    分解直调 `sample_2d`（2 的幂波长 ≤ 2048 m，分解精确且不触碰 ADR-09 冻结契约，仅复用其哈希与
    fade）。
-4. **版本号**：`TERRAIN_HEIGHT_VERSION = 1`，任何层参数/形态变更必须递增（对齐 ADR-09 §5 纪律）。
+4. **版本号**：初版为 `TERRAIN_HEIGHT_VERSION = 1`，任何层参数/形态变更必须递增（对齐 ADR-09 §5 纪律）。当前地形随 [ADR-16 平原盆地与走廊城市群](ADR-16-stage2-city-five-layers-ids.md#平原盆地与走廊城市群2026-12-03版本-3) 升至版本 3。
 
 ## 7. 验收标准（本步 headless 自动化，Linux x86_64 为开发验证环境）
 

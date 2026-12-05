@@ -61,11 +61,11 @@ void GigantStreamScheduler::update_footprint_proxy(CharacterBody3D *p_human) {
 	const int64_t x = int64_t(std::floor(world_x * 0.25 + 0.5)) * 4 - PROXY_SIDE / 2;
 	const int64_t z = int64_t(std::floor(world_z * 0.25 + 0.5)) * 4 - PROXY_SIDE / 2;
 	constexpr int step = PROXY_SIDE + 1;
-	std::array<int16_t, PROXY_POINTS> depths;
+	std::array<int32_t, PROXY_POINTS> depths;
 	bool altered = false;
 	for (int j = 0; j < step; ++j) {
 		for (int i = 0; i < step; ++i) {
-			const int16_t value = world_core->deltas().height_cm(x + i, z + j);
+			const int32_t value = world_core->deltas().height_cm(x + i, z + j);
 			depths[j * step + i] = value;
 			altered |= value != 0;
 		}

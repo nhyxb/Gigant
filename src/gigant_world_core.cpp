@@ -66,8 +66,8 @@ MacroStamp encode_stamp(const ContactEvent &event) {
 
 bool building_overlaps(const ContactOutline &shape, WorldPoint center,
 		const GigantCityGenerator::Building &building) {
-	return shape.intersects_box({building.x - center.x, building.z - center.z},
-			building.width * 0.5, building.depth * 0.5);
+	return shape.intersects_box({building.x - center.x, building.z - center.z}, building.width * 0.5,
+			building.depth * 0.5, Math::deg_to_rad(building.heading_deg));
 }
 
 } // namespace
@@ -91,9 +91,9 @@ WorldCore::Impact WorldCore::settle(const ContactEvent &event, const GigantCityG
 	const double b = event.length * 0.60;
 	const double reach_x = std::hypot(a * c, b * s);
 	const double reach_z = std::hypot(a * s, b * c);
-	const double depth = (event.kind == SIT_DOWN ? 2.4 : 1.55) * scale;
+	const double depth = contact_depth(event.height, event.kind == SIT_DOWN);
 	GigantCityGenerator::BuildingQuery building_buckets(city);
-	visit_chunks(event.center, shape, MAX_BUILDING_HALF, [&](ChunkCoord key) {
+	visit_chunks(event.center, shape, city.uses_city_layout() ? CityLayout::MAX_BUILDING_REACH : MAX_BUILDING_HALF, [&](ChunkCoord key) {
 		MemoryDeltaStore::ChunkChange change;
 		change.key = key;
 		const auto *snapshot = store.find(key);
@@ -108,15 +108,16 @@ WorldCore::Impact WorldCore::settle(const ContactEvent &event, const GigantCityG
 			for (int x = lo_x; x <= hi_x; ++x) {
 				const double dx = block_x + x;
 				const double dz = block_z + z;
-				const int16_t cm = MemoryDeltaStore::height_profile_cm(dx, dz, a, b, c, s, depth);
+				const int32_t cm = MemoryDeltaStore::height_profile_cm(dx, dz, a, b, c, s, depth);
 				if (cm == 0) {
 					continue;
 				}
 				const uint16_t index = z * SIDE + x;
-				const int16_t previous = snapshot && snapshot->heights ? (*snapshot->heights)[index] : 0;
-				const int16_t next = MemoryDeltaStore::combine_height(cm, previous);
+				const int32_t previous = snapshot && snapshot->heights ? (*snapshot->heights)[index] : 0;
+				const int32_t next = MemoryDeltaStore::combine_height(cm, previous);
 				if (next != previous) {
-					change.heights.emplace_back(index, next);
+					// Fine contacts end at 400 m (a 19.2 m seat), within the 16-bit patch range.
+					change.heights.emplace_back(index, int16_t(next));
 					stamp.min_x = std::min(stamp.min_x, x);
 					stamp.min_z = std::min(stamp.min_z, z);
 					stamp.max_x = std::max(stamp.max_x, x);
@@ -169,7 +170,7 @@ bool WorldCore::human_hit(const ContactEvent &event, WorldPoint feet, double rad
 	if (feet.y > event.center.y + 0.30 || feet.y < event.center.y - 1.8) {
 		return false;
 	}
-	const ContactOutline contact(event.width, event.length, std::cos(event.yaw), std::sin(event.yaw));
+	const ContactOutline contact(event.kind, event.width, event.length, std::cos(event.yaw), std::sin(event.yaw));
 	const auto &shape = contact.vertices;
 	const ContactOutline::Point p{feet.x - event.center.x, feet.z - event.center.z};
 	bool inside = true;
@@ -187,6 +188,16 @@ bool WorldCore::human_hit(const ContactEvent &event, WorldPoint feet, double rad
 		}
 	}
 	return inside;
+}
+
+PackedVector2Array GigantWorldCore::get_contact_outline(int64_t p_kind) {
+	PackedVector2Array vertices;
+	if (p_kind >= LEFT_FOOT && p_kind <= SIT_DOWN) {
+		for (const auto &point : ContactOutline::normalized(ContactKind(p_kind))) {
+			vertices.append(Vector2(point.x, point.z));
+		}
+	}
+	return vertices;
 }
 
 bool GigantWorldCore::setup(const Ref<GigantCityGenerator> &p_city, const Ref<GigantTerrainHeight> &p_height, int64_t p_seed) {
@@ -470,6 +481,7 @@ void GigantWorldCore::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("setup", "city", "height", "seed"), &GigantWorldCore::setup);
 	ClassDB::bind_method(D_METHOD("submit_contact", "kind", "token", "tier", "cx", "cz", "offset", "yaw"), &GigantWorldCore::submit_contact);
 	ClassDB::bind_method(D_METHOD("contact_hits_human", "kind", "tier", "contact", "feet", "radius"), &GigantWorldCore::contact_hits_human);
+	ClassDB::bind_static_method("GigantWorldCore", D_METHOD("get_contact_outline", "kind"), &GigantWorldCore::get_contact_outline);
 	ClassDB::bind_method(D_METHOD("is_destroyed", "cx", "cz", "id"), &GigantWorldCore::is_destroyed);
 	ClassDB::bind_method(D_METHOD("get_footprint", "id"), &GigantWorldCore::get_footprint);
 	ClassDB::bind_method(D_METHOD("get_chunk_delta", "cx", "cz"), &GigantWorldCore::get_chunk_delta);

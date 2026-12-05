@@ -6,7 +6,7 @@
 	"lru_chunk_cache_max": 192,
 	"rings": {
 		"physics_radius_m": 128.0,
-		"s0_fine_render_radius_m": 1024.0,
+		"s0_fine_render_radius_m": 448.0,
 		"s1_far_lod_radius_m": 2048.0,
 		"s2_roaming_base_radius_m": 2048.0
 	},

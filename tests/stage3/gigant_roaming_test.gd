@@ -132,7 +132,7 @@ func _test_routes_and_actions() -> void:
 
 	# Start off a long road between two settlements. Read the route from the
 	# city generator so the test also catches transposed axes and corner errors.
-	var linked_city := _city.generate_chunk(-328, -572)
+	var linked_city := _city.generate_chunk(settlement.chunk_x, settlement.chunk_z)
 	var followed_road := false
 	for road: Dictionary in linked_city.corridors:
 		var start := Vector2(road.ax, road.az)
@@ -183,9 +183,10 @@ func _test_river_crossing() -> void:
 	print("[stage3-roaming] S2 river crossing %.2f m, dry bank at %.2f m" % [ai_end.z - START, FAR_BANK - START])
 
 	# A dry mountain slope with more than 6.4 m of relief across two strides.
-	const RIDGE := Vector3(59978.0, 0.0, 76719.0)
+	const RIDGE := Vector3(-32807.0, 0.0, 128112.0)
 	var relief := absf(_height.sample_world_base(RIDGE.x, RIDGE.z + 8.0) - _height.sample_world_base(RIDGE.x, RIDGE.z - 8.0))
-	_expect(relief > 6.4, "ridge fixture exceeds the two-stride grade limit")
+	_expect(relief > 6.4 and _height.sample_world_river(RIDGE.x, RIDGE.z) == 0.0,
+			"dry ridge fixture exceeds the two-stride grade limit")
 	var ridge := _giant(0, RIDGE)
 	var start := _relative(ridge.get_state().position)
 	for frame in 60:

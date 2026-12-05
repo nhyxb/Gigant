@@ -4,7 +4,6 @@ extends SceneTree
 
 const Sandbox = preload("res://scripts/main/main.gd")
 const Scene = preload("res://scenes/main/main.tscn")
-const FOOTPRINT_SHADER := preload("res://assets/shaders/gigant_footprint.gdshader")
 const TERRAIN_SHADER := preload("res://assets/shaders/gigant_terrain_clipmap.gdshader")
 const PHYSICS := 0
 const S0 := 1
@@ -170,6 +169,21 @@ func _check_giant_presentation() -> void:
 	for frame in 3:
 		await physics_frame
 	_expect(not sandbox.giant_third_person, "V switches the giant to first person")
+	var head_layer := Sandbox.Actor.FIRST_PERSON_HIDDEN_LAYER
+	var foreground_camera := sandbox._giant_presentation.foreground_camera
+	_expect(not sandbox.camera.get_cull_mask_value(head_layer) and not foreground_camera.get_cull_mask_value(head_layer),
+			"both giant cameras hide the head in first person")
+	var bodies := sandbox.giant._first_person_bodies
+	_expect(bodies.size() == 1, "the mixed whitebox mesh keeps a first-person body")
+	for original in bodies:
+		var body: MeshInstance3D = bodies[original]
+		var full := original.mesh.surface_get_arrays(0)
+		var visible := body.mesh.surface_get_arrays(0)
+		_expect(original.get_layer_mask_value(head_layer) and body.visible and
+				visible[Mesh.ARRAY_INDEX].size() == full[Mesh.ARRAY_VERTEX].size() - 72,
+				"only the two head boxes are removed from the whitebox color pass")
+	_expect(not sandbox.giant._proxy_meshes[0].get_layer_mask_value(head_layer),
+			"the complete shadow rig bypasses the first-person mask")
 	var eye := sandbox.camera.global_position - giant.global_position
 	_expect(Vector2(eye.x, eye.z).length() < height * 0.2 and absf(eye.y - height * 0.9) < height * 0.12,
 			"the first-person eye sits on the head (offset %s)" % eye)
@@ -182,6 +196,8 @@ func _check_giant_presentation() -> void:
 	_expect(sandbox.giant_third_person and
 			absf(Vector3(sandbox.camera.global_position - giant.global_position).length() - third_distance) < 0.5,
 			"V returns to the third-person arm")
+	_expect(sandbox.camera.get_cull_mask_value(head_layer) and foreground_camera.get_cull_mask_value(head_layer),
+			"both giant cameras restore the complete third-person model")
 
 	# Walking stores one vector outline per contact and presents it on the ground.
 	var landed := await _walk_until(sandbox, 2)
@@ -209,12 +225,11 @@ func _check_giant_presentation() -> void:
 			shaken = shaken or absf(sandbox.camera.h_offset) > 0.0 or absf(sandbox.camera.v_offset) > 0.0
 		_expect(shaken, "a landing shakes the camera")
 		await _wait(func() -> bool: return is_zero_approx(sandbox.camera.h_offset), 200, "the shake decays")
-		# A contact on a loaded building swaps it for a pooled ruin in the same frame.
+		# A contact removes a loaded building from the live batch in the same frame.
 		var home := _find_loaded_building(sandbox)
 		if home.is_empty():
 			_expect(false, "a streamed building is available to crush")
 		else:
-			var before: int = int(world.city_renderer.get_stats().s0_ruins)
 			var site := Vector3(float(home.pos_wx) - float(home.chunk_x) * 64.0, 0.0,
 					float(home.pos_wz) - float(home.chunk_z) * 64.0)
 			_expect(core.submit_contact(0, 500, 0, home.chunk_x, home.chunk_z, site, 0.0),
@@ -222,9 +237,8 @@ func _check_giant_presentation() -> void:
 			var impacts := core.drain_impacts()
 			world.present_impacts(impacts)
 			world.soundscape.play_contact(impacts[0])
-			var after: Dictionary = world.city_renderer.get_stats()
-			_expect(int(after.s0_ruins) > before and not bool(world.city_renderer.lookup_building(home.id).get("exists", true)),
-					"a crushed building becomes a pooled ruin in the same frame")
+			_expect(core.is_destroyed(home.chunk_x, home.chunk_z, home.id) and not world.city_renderer.lookup_building(home.id).exists,
+					"a crushed building leaves the active batch in the same frame")
 			_expect(bool(world.city_renderer.verify_all_mappings().ok), "ruin and building pools stay consistent")
 
 	var centre: Dictionary = core.get_footprint(1)
@@ -259,15 +273,24 @@ func _check_giant_presentation() -> void:
 	_expect(int(far.visible_footprints) == 0 and int(far.pixel_culled) > int(near.pixel_culled),
 			"a footprint below the pixel threshold is culled")
 
-	# 400 m: the near ring keeps LOD2 palette buildings and never falls back to blocks.
+	# The bounded palette ring retains single buildings in the visible city.
 	for tier in [1, 2, 3]:
 		await _change_tier(sandbox, 1, tier)
-	await _wait(func() -> bool: return _stream_settled(world) and int(world.city_renderer.get_stats().s0_lod2) > 0, 900,
-			"palette buildings stream in at 400 m")
+	await _wait(func() -> bool: return (_stream_settled(world) and world._prefetched_city.is_empty() and
+			int(world.city_renderer.get_stats().s0_buildings) > 0), 900,
+			"single buildings stream in at 400 m")
 	var render: Dictionary = world.city_renderer.get_stats()
-	_expect(int(render.s0_lod2) > 0 and int(render.s0_far) == 0 and int(render.s0_lod0) == 0 and int(render.s0_lod1) == 0,
-			"400 m near ring is LOD2 only (lod2=%d far=%d)" % [int(render.s0_lod2), int(render.s0_far)])
-	_expect(is_equal_approx(float(world.stream.get_ring_stats(S0).radius_m), world.profile.get_palette_ring_radius_m()),
+	if world.catalog_report.authored_archetype_count > 0:
+		_expect(render.s0_lod0 + render.s0_lod1 > 0 and render.s0_lod2 > 0,
+				"400 m keeps original Kenney models and their middle meshes")
+	elif world.catalog_report.kenney_ids.size() == world.catalog_report.archetype_count:
+		_expect(render.s0_lod0 + render.s0_lod1 > 0 and render.s0_far > 0 and render.s0_lod2 == 0,
+				"400 m retains Kenney buildings with a shared S0Far outer band (%d/%d/%d/%d)" %
+				[render.s0_lod0, render.s0_lod1, render.s0_lod2, render.s0_far])
+	elif world.catalog_report.kenney_ids.is_empty():
+		_expect(render.s0_buildings == render.s0_lod2, "400 m fallback still uses palette LOD2")
+	var palette_radius := minf(world.profile.get_s0_fine_render_radius_m(), world.profile.get_palette_ring_radius_m())
+	_expect(is_equal_approx(float(world.stream.get_ring_stats(S0).radius_m), palette_radius),
 			"the palette ring uses the profile radius")
 	_expect(int(render.ruin_capacity_overflows) == 0, "ruin pools absorb the restored ruins")
 	var fine_events: int = int(core.get_stats().events)
@@ -275,13 +298,16 @@ func _check_giant_presentation() -> void:
 	var precise: Dictionary = core.get_footprint(fine_events + 1)
 	_expect(not precise.is_empty() and float(precise.height_m) == 400.0 and not bool(precise.damage),
 			"a 400 m landing keeps its fine outline and damage")
-	await _change_tier(sandbox, 1, 4)
-	await _wait(func() -> bool: return _stream_settled(world), 600, "proxies replace single buildings at 800 m")
-	_expect(int(world.stream.get_ring_stats(S0).wanted_count) == 0, "800 m drops single buildings")
+	for tier in [4, 5]:
+		await _change_tier(sandbox, 1, tier)
+		await _wait(func() -> bool: return _stream_settled(world) and world._prefetched_city.is_empty(), 1200,
+				"detailed and low-poly blocks stream in at %d m" % (50 << tier))
+		var visible_city := world.city_renderer.get_stats()
+		_expect(int(world.stream.get_ring_stats(S0).wanted_count) > 0 and visible_city.s0_lod1 > 0 and visible_city.s1_proxies > 0,
+				"%d m keeps individual Kenney models and low-poly blocks" % (50 << tier))
 
 	# Relief only fades from 6,400 m and follows the observation height smoothly.
-	for tier in [5, 6]:
-		await _change_tier(sandbox, 1, tier)
+	await _change_tier(sandbox, 1, 6)
 	_expect(is_equal_approx(world.terrain.get_relief_scale(), 1.0), "relief is complete below 3,200 m")
 	await _change_tier(sandbox, 1, 7)
 	await _wait(func() -> bool: return world.terrain.get_relief_scale() < 0.75, 300, "relief fades at 6,400 m")
@@ -312,16 +338,15 @@ func _check_giant_presentation() -> void:
 	_expect(bool(macro_outline.damage) and float(macro_outline.length_m) > 7000.0, "the macro outline is the damage stamp")
 	print("[presentation] relief 6400m=%.3f 51200m=%.3f" % [faded, world.terrain.get_relief_scale()])
 
-	# Descend: ruins and outlines of every scale are restored for the same region.
+	# Descend inside the macro footprint and recover the recorded clearing.
 	for tier in range(9, -1, -1):
 		await _change_tier(sandbox, -1, tier)
-	await _wait(func() -> bool: return _ring_settled(world, S0) and int(world.city_renderer.get_stats().s0_ruins) > 0, 900,
-			"ruins return after the descent")
+	await _wait(func() -> bool: return _ring_settled(world, S0), 900, "settle the close ring after the descent")
 	var restored: Dictionary = world.city_renderer.get_stats()
-	_expect(int(restored.s0_ruins) > 0 and not bool(world.city_renderer.lookup_building(target.id).exists) and
+	_expect(int(restored.s0_ruins) == 0 and not bool(world.city_renderer.lookup_building(target.id).exists) and
 			bool(world.city_renderer.verify_all_mappings().ok) and
 			int(core.get_stats().footprints) == int(core.get_stats().events),
-			"3D ruins come back and outlines of all scales stay stored")
+			"the macro footprint stays clear and outlines of all scales stay stored")
 	_expect(is_equal_approx(world.terrain.get_relief_scale(), 1.0), "relief returns after the descent")
 	sandbox.queue_free()
 	await process_frame
@@ -351,7 +376,7 @@ func _find_building(sandbox: Sandbox, require_loaded: bool) -> Dictionary:
 
 
 func _check_footprint_scales() -> void:
-	# 50 m, 400 m, 3,200 m and 51,200 m outlines share one draw and stay selectable.
+	# 50 m, 400 m, 3,200 m and 51,200 m outlines share the terrain surface.
 	var height := GigantTerrainHeight.new()
 	height.world_seed = 20261204
 	var city := GigantCityGenerator.new()
@@ -364,7 +389,7 @@ func _check_footprint_scales() -> void:
 	terrain.set_world_core(core)
 	var renderer := GigantFootprintRenderer.new()
 	root.add_child(renderer)
-	_expect(renderer.setup(FOOTPRINT_SHADER, 2048, 2.0), "footprint renderer setup")
+	_expect(renderer.setup(2048, 2.0), "footprint renderer setup")
 	renderer.set_terrain(terrain)
 	renderer.set_world_core(core)
 	# The outlines overlap near one place, as when a giant grows where it stands.
@@ -381,6 +406,23 @@ func _check_footprint_scales() -> void:
 	renderer.update_view(camera, pixels, viewport, 2000.0, 0, 0, Vector3.ZERO)
 	var low: Dictionary = renderer.get_stats()
 	_expect(int(low.visible_footprints) == 4, "all four scales draw together from 500 m (%d drawn)" % int(low.visible_footprints))
+	var ground := terrain.get_node("TerrainL0") as MeshInstance3D
+	var surface := ground.get_active_material(0) as ShaderMaterial
+	_expect(surface.get_shader_parameter("u_footprint_enabled") and renderer.get_child_count() == 0,
+			"marks are shaded on the terrain without a separate mesh")
+	terrain.set_camera_global(0, 0, Vector3(61.0, 0.0, 225.0))
+	renderer.update_view(camera, pixels, viewport, 2000.0, 0, 0, Vector3.ZERO)
+	var scrolled := renderer.get_stats()
+	_expect(scrolled.rebuilds == low.rebuilds + 1 and scrolled.visible_footprints == low.visible_footprints,
+			"the stamp index follows a scrolling terrain window")
+	var shift := Vector3(-64.0, 0.0, 64.0)
+	terrain.on_origin_shifted(shift)
+	camera.origin += shift
+	renderer.update_view(camera, pixels, viewport, 2000.0, 1, -1, Vector3.ZERO)
+	var rebased := renderer.get_stats()
+	_expect(rebased.rebuilds == scrolled.rebuilds + 1 and rebased.visible_cells == scrolled.visible_cells,
+			"rebasing republishes mark coordinates without changing their coverage")
+	terrain.on_origin_shifted(-shift)
 	camera = Transform3D(Basis(Vector3.RIGHT, -PI * 0.5), Vector3(60.0, 20000.0, 225.0))
 	renderer.update_view(camera, pixels, viewport, 200000.0, 0, 0, Vector3.ZERO)
 	var high: Dictionary = renderer.get_stats()

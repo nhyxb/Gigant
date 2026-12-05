@@ -10,6 +10,12 @@
   [ADR-16](ADR-16-stage2-city-five-layers-ids.md)（L1 纯 C++ 五层确定性城市生成、`uint64` 永久建筑 ID、S1 街区 Proxy 与 16×16 @4 m 地表控制）。
 - **范围**：阶段 2 第三步——外部低模日式建筑包约定与隔离、成品楼目录映射与零依赖白模回退、S0 分组 MultiMesh 渲染与 S1 远景 Proxy 块体、桥梁锚点占位、`u_layer3_control` 路网/城市/浅滩河谷着色接入、Mobile/Forward+ 双端轻量 `WorldEnvironment` 预设、以及阶段 2 巡检场景与双端验收。**不实现**阶段 3 角色玩法与巨人漫游 AI，**不污染**正式 `scenes/main/main.tscn` 与 `project.godot`。
 
+## 补充决策：Kenney CC0 城市资源（阶段 5）
+
+- `assets/models/kenney_city/` 仅存放经许可审查的 Kenney CC0 GLB、必要调色板和各包原许可证，可以纳入仓库；不改变 `assets/external/` 不跟踪、不静态 preload 的规则。
+- 正式沙盒优先将 Kenney 成品楼映射到原有 15 个原型，保持原型顺序、楼层范围、分区、占地/高度标称尺寸和 5 m 防悬空地基。缺少单栋或其调色板时保留日式包 → 白模的逐栋回退；`--whitebox` 绕过两套模型。Kenney 的 LOD0 与 LOD1 共用完整单表面网格，两池分别负责近域投影与中景无投影。50–400 m 档按观察焦点的水平距离选择 Kenney 两级，密集街区按近到远分配真模型三角面预算，超过覆盖范围直接切到共享带窗 S0Far，S0 圈外继续使用 S1。400 m 仍使用既有缩小 S0 圈，缺失 Kenney 的楼继续沿用原 LOD2 策略。以上均不改变权威碰撞、楼栋 ID、城市地表或废墟。
+- 路灯、交通标牌、桥梁组件及备用成品楼作为可编辑资源，不自动布置；坡地的 Clipmap 道路和跨河的程序化桥接保持现状。不要把平面路块叠到世界道路上。
+
 ## 1. 外部资产包审计与导入隔离约定
 
 本地外部包位于 `assets/external/LowPolyJapaneseTownBuildings/`（已在 `.gitignore` 中被 `/assets/external/` 整目录忽略）。审计原始元数据（`manifest.json`、`PIVOTS.txt`、`SIZES.txt`、`LODs/LOD_LIST.txt`、`palette/palette32.json`、`palette/palette32_tone.png`、`README.md`）结论如下：
@@ -104,3 +110,16 @@
 3. **建筑首层防掩埋与桥梁引道衔接**：
    - `GigantCityRenderer::on_s0_chunk_loaded` 改用 `placed_y = min(h_max + 0.15, h_min + max(eff_foundation - 0.6, 0.0))`，确保整地台地内建筑首层显露、地基扎稳不悬空；
    - 桥梁网格两端增设斜坡引道翼墙，`_add_bridge_refs` 对齐河堤岸高程并保持 `≥ 3.6 m` 净空跨过水平水面，Clipmap 地形 Shader 收紧桥下道路掩码（`smoothstep(0.34, 0.56, river_raw)`）以杜绝沥青纹理溢入河面。
+
+## 7. 巨人中远景建筑过渡
+
+日式包及白模沿用 50–200 m 档的相机斜距与后撤补偿。补偿从 50 m 渐入，至 100 m 进入完整效果并设上限，LOD0 仍按实际相机斜距选取。S0Far 采用单个 12 面盒体与共享材质。S0Far 与 S1 按米制立面坐标绘制低对比窗格，用屏幕导数淡化远处窗格。材质复用实例色，零纹理采样，浮动原点平移时窗格相位稳定。
+
+后备 LOD1 的补偿上限为 12 m，LOD2 为 190 m。100 m 巨人水平后撤 88 m 时，LOD2 阈值约从 220 m 延至 355 m（Mobile），从 360 m 延至 495 m（Forward+）。Kenney 使用下表的平面焦点半径，从近到远分配已计入阴影级联的三角面预算。已经处于相应层级的楼可多保留 12 m，减少边界反复切换。密集街区的有效覆盖可随预算收短。
+
+| 渲染器 | LOD0 投影半径 | LOD1 真模型上限 | 真模型预算（含阴影） | 100 / 200 / 400 m 最大采样峰值 |
+| --- | ---: | ---: | ---: | ---: |
+| Mobile | 52 m | 400 m | 155,000 面 | 33 次绘制 / 418,966 面 |
+| Forward+ | 52 m | 850 m | 1,000,000 面 | 128 次绘制 / 1,398,833 面 |
+
+实拍采用 Linux Radeon Vulkan，三个身高档各采集四个第三人称方向及一个第一人称角度。最远 Kenney 实例距脚下分别为 399.75 m 和 849.32 m。短距和中距每个原型共用一个单表面网格，15 个原型复用三个套件图集材质。

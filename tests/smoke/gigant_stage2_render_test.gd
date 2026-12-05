@@ -47,9 +47,12 @@ func _process(_delta: float) -> bool:
 
 	match _phase:
 		0:
+			if not _test_terrain_surface_control():
+				_finish()
+				return true
 			_test_catalog_dual_paths()
 			_test_environment_presets()
-			_test_terrain_surface_control()
+			_test_giant_middle_lod()
 			_setup_streaming_integration()
 			if _sched == null:
 				_finish()
@@ -108,16 +111,11 @@ func _test_catalog_dual_paths() -> void:
 			"白模回退提供 LOD0/LOD1 双级 Mesh")
 
 	# 用白模渲染器验证真实城市区块挂载
-	var h := GigantTerrainHeight.new()
-	h.world_seed = SEED
-	var cg := GigantCityGenerator.new()
-	cg.setup(SEED, h)
-	var city := cg.find_city_near(0, 0, 3)
-	wb_renderer.set_height_authority(h)
-	var acx := int(city["chunk_x"])
-	var acz := int(city["chunk_z"])
-	wb_renderer.on_s0_chunk_loaded(acx, acz, cg.generate_chunk(acx, acz))
-	wb_renderer.on_s1_chunk_loaded(acx + 12, acz + 12, cg.generate_chunk(acx + 12, acz + 12))
+	wb_renderer.set_height_authority(_height)
+	var acx := _city_chunk.x
+	var acz := _city_chunk.y
+	wb_renderer.on_s0_chunk_loaded(acx, acz, _city_gen.generate_chunk(acx, acz))
+	wb_renderer.on_s1_chunk_loaded(acx + 12, acz + 12, _city_gen.generate_chunk(acx + 12, acz + 12))
 	var wb_st := wb_renderer.get_stats()
 	var wb_mv := wb_renderer.verify_all_mappings()
 	_expect(int(wb_st["s0_buildings"]) > 0 and bool(wb_mv["ok"]),
@@ -146,15 +144,55 @@ func _test_environment_presets() -> void:
 	sun.queue_free()
 
 
-func _test_terrain_surface_control() -> void:
+func _test_giant_middle_lod() -> void:
+	var renderer := GigantCityRenderer.new()
+	root.add_child(renderer)
+	renderer.configure_lod_distances(35.0, 76.0, 220.0, false)
+	BuildingCatalog.load_and_register(renderer, "res://assets/external/LowPolyJapaneseTownBuildings",
+			false, true, true)
+	var lightweight_meshes := 0
+	for node in renderer.get_children():
+		if not String(node.name).ends_with("_LOD2"):
+			continue
+		var mesh: Mesh = node.multimesh.mesh
+		var indices: PackedInt32Array = mesh.surface_get_arrays(0)[Mesh.ARRAY_INDEX]
+		if mesh.get_surface_count() == 1 and indices.size() >= 84 * 3 and indices.size() <= 168 * 3:
+			lightweight_meshes += 1
+	_expect(lightweight_meshes == 15, "全部 15 种楼型都有单表面 84–168 面的调色板 LOD2")
+	var far := renderer.get_node("S0FarBuildings") as MultiMeshInstance3D
+	var face_indices: PackedInt32Array = far.multimesh.mesh.surface_get_arrays(0)[Mesh.ARRAY_INDEX]
+	_expect(face_indices.size() == 36 and far.material_override is ShaderMaterial,
+			"S0Far 只有 12 个三角面并复用窗带材质")
+
+	var building := {"id": 101, "category": 3, "floors": 20, "block_x": 2, "block_z": 0,
+		"pos_wx": 288.0, "pos_wz": 32.0, "size_w": 24.0, "size_d": 20.0, "height_m": 64.0,
+		"base_h": 0.0, "orient_deg": 0}
+	var eye := Vector3(0, 94, 32)
+	renderer.update_camera_global(0, 0, eye)
+	renderer.on_s0_chunk_loaded(4, 0, {"buildings": [building]})
+	_expect(renderer.lookup_building(101).lod_tier == 3, "旧斜距在对岸使用 S0Far")
+	renderer.update_camera_global(0, 0, eye, 100.0, 88.0)
+	_expect(renderer.lookup_building(101).lod_tier == 2, "100 m 后撤补偿把对岸建筑升到轻量 LOD2")
+	renderer.update_camera_global(0, 0, eye)
+	_expect(renderer.lookup_building(101).lod_tier == 3 and renderer.verify_all_mappings().ok,
+			"同位置取消补偿即恢复原阈值，永久 ID 映射一致")
+	renderer.queue_free()
+
+
+func _test_terrain_surface_control() -> bool:
 	_height = GigantTerrainHeight.new()
 	_height.world_seed = SEED
 	_city_gen = GigantCityGenerator.new()
 	_city_gen.setup(SEED, _height)
 
-	var city := _city_gen.find_city_near(0, 0, 3)
-	_expect(bool(city.get("exists", false)), "找到测试城市锚点")
-	_city_chunk = Vector2i(int(city["chunk_x"]), int(city["chunk_z"]))
+	var anchor := _city_gen.find_city_near(0, 0, 3)
+	_expect(anchor.exists, "找到测试城市锚点")
+	if not anchor.exists:
+		return false
+	var payload := _find_populated_payload(Vector2i(anchor.chunk_x, anchor.chunk_z))
+	_expect(not payload.is_empty(), "锚点附近有可供挂载和移除检查的建筑")
+	if payload.is_empty():
+		return false
 
 	var shader := load(SHADER_PATH) as Shader
 	_terrain = GigantTerrain.new()
@@ -165,7 +203,6 @@ func _test_terrain_surface_control() -> void:
 	# 默认未启用 u_layer3_control 恒为 0（向后兼容 ADR-15）
 	_expect(_terrain.get_layer3_control(0) == Vector4.ZERO, "初始 u_layer3_control 恒为 0")
 
-	var payload := _city_gen.generate_chunk(_city_chunk.x, _city_chunk.y)
 	var surface: PackedFloat32Array = payload["surface_control"]
 	var road_idx := -1
 	for i in range(surface.size()):
@@ -193,6 +230,17 @@ func _test_terrain_surface_control() -> void:
 	# 荒野区块应无路网与硬化权重
 	var wild_col := _terrain.read_surface_slot(0, 0, 0)
 	_expect(wild_col.r >= 0.0, "surface_mask 槽位可正常读取")
+	return true
+
+
+func _find_populated_payload(anchor: Vector2i) -> Dictionary:
+	for z in range(anchor.y - 8, anchor.y + 9):
+		for x in range(anchor.x - 8, anchor.x + 9):
+			var payload := _city_gen.generate_chunk(x, z)
+			if payload.buildings.size() >= 2 and payload.surface_control.has(1.0):
+				_city_chunk = Vector2i(x, z)
+				return payload
+	return {}
 
 
 func _setup_streaming_integration() -> void:

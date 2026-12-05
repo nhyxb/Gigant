@@ -5,9 +5,13 @@
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/error_macros.hpp>
 #include <godot_cpp/core/math.hpp>
+#include <godot_cpp/variant/packed_int32_array.hpp>
+#include <godot_cpp/variant/packed_int64_array.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
 
 using namespace godot;
 
@@ -33,10 +37,6 @@ int64_t ceil_div_i64(int64_t p_a, int64_t p_b) {
 constexpr uint64_t K_DOMAIN = 0xC2B2AE3D27D4EB4FULL;
 constexpr uint64_t K_MIX = 0x165667B19E3779F9ULL;
 
-constexpr uint64_t LBL_ANCHOR = 1;
-constexpr uint64_t LBL_JITTER_X = 2;
-constexpr uint64_t LBL_JITTER_Z = 3;
-constexpr uint64_t LBL_RADIUS = 4;
 constexpr uint64_t LBL_SECTOR = 5;
 constexpr uint64_t LBL_INDUSTRY = 6;
 constexpr uint64_t LBL_CORRIDOR = 7;
@@ -138,66 +138,7 @@ double GigantCityGenerator::_layer_at(double p_wx, double p_wz, const char *p_la
 // ---- L1：聚落锚点（ADR-16 §4）----
 
 void GigantCityGenerator::_city_anchor(int64_t p_l1_x, int64_t p_l1_z, CityAnchor &r_out) const {
-	r_out = CityAnchor(); // radius == 0 → 不存在
-
-	uint64_t h = domain(LBL_ANCHOR);
-	h = mix64(h, (uint64_t)CITY_ALGORITHM_VERSION);
-	h = mix64(h, (uint64_t)world_seed);
-	h = mix64(h, (uint64_t)p_l1_x);
-	h = mix64(h, (uint64_t)p_l1_z);
-	const double roll = h01(h);
-	// Even a shallow bank cannot admit this roll; skip terrain sampling.
-	if (roll >= ANCHOR_P_BASE + ANCHOR_P_SHALLOW_BONUS) {
-		return;
-	}
-
-	// 抖动：±5632 m（8192 − R_max=2560 → 城市完整落于本 L1 格内）。
-	const int64_t jx = (int64_t)std::floor(h01(mix64(h, LBL_JITTER_X)) * (2.0 * ANCHOR_JITTER_MAX_M))
-			- (int64_t)ANCHOR_JITTER_MAX_M;
-	const int64_t jz = (int64_t)std::floor(h01(mix64(h, LBL_JITTER_Z)) * (2.0 * ANCHOR_JITTER_MAX_M))
-			- (int64_t)ANCHOR_JITTER_MAX_M;
-	const int64_t ax = p_l1_x * L1_CELL_M + L1_CELL_M / 2 + jx;
-	const int64_t az = p_l1_z * L1_CELL_M + L1_CELL_M / 2 + jz;
-
-	// 深河道禁城；浅滩平地概率加成（与宏观河谷浅滩正联动）。
-	const double river = _layer_at((double)ax, (double)az, "river");
-	if (river <= ANCHOR_RIVER_REJECT_M) {
-		return;
-	}
-	double p = ANCHOR_P_BASE;
-	if (river >= ANCHOR_SHALLOW_LO && river <= ANCHOR_SHALLOW_HI) {
-		p += ANCHOR_P_SHALLOW_BONUS;
-	}
-	if (roll >= p) {
-		return; // 本 L1 格无城市（密度自然稀疏化）
-	}
-
-	// 远域山脊避让。
-	const double ridge = _layer_at((double)ax, (double)az, "ridge");
-	if (ridge >= ANCHOR_RIDGE_REJECT_M) {
-		return;
-	}
-
-	// 过陡山坡禁城：中心 ±128 m 四方向最大坡度。
-	const double hc = _height_at((double)ax, (double)az);
-	double max_grade = 0.0;
-	const int64_t dirs[4][2] = { { 128, 0 }, { -128, 0 }, { 0, 128 }, { 0, -128 } };
-	for (int i = 0; i < 4; i++) {
-		const double hn = _height_at((double)(ax + dirs[i][0]), (double)(az + dirs[i][1]));
-		const double g = std::abs(hn - hc) / 128.0;
-		if (g > max_grade) {
-			max_grade = g;
-		}
-	}
-	if (max_grade > ANCHOR_MAX_GRADE) {
-		return;
-	}
-
-	r_out.l1_x = p_l1_x;
-	r_out.l1_z = p_l1_z;
-	r_out.ax = ax;
-	r_out.az = az;
-	r_out.radius = CITY_R_MIN_M + h01(mix64(h, LBL_RADIUS)) * CITY_R_SPAN_M;
+	r_out = height->sample_city_anchor(world_seed, p_l1_x, p_l1_z);
 }
 
 void GigantCityGenerator::_gather_cities(int64_t p_chunk_x, int64_t p_chunk_z,
@@ -232,7 +173,7 @@ double GigantCityGenerator::_r_eff(const CityAnchor &p_city, double p_wx, double
 	const double ratio = dist / p_city.radius;
 	const int64_t sector = _sector_of(dx, dz);
 	uint64_t h = domain(LBL_SECTOR);
-	h = mix64(h, (uint64_t)CITY_ALGORITHM_VERSION);
+	h = mix64(h, (uint64_t)LEGACY_CITY_ALGORITHM_VERSION);
 	h = mix64(h, (uint64_t)world_seed);
 	h = mix64(h, (uint64_t)p_city.l1_x);
 	h = mix64(h, (uint64_t)p_city.l1_z);
@@ -275,7 +216,7 @@ int64_t GigantCityGenerator::_zone_at(const std::vector<CityAnchor> &p_cities,
 	if (r <= ZONE_R_INDUSTRIAL) {
 		// 工业只落在本城哈希选中的 2/8 扇区；其余扇区该环带降级为住宅（ADR-16 §6）。
 		uint64_t h = domain(LBL_INDUSTRY);
-		h = mix64(h, (uint64_t)CITY_ALGORITHM_VERSION);
+		h = mix64(h, (uint64_t)LEGACY_CITY_ALGORITHM_VERSION);
 		h = mix64(h, (uint64_t)world_seed);
 		h = mix64(h, (uint64_t)city.l1_x);
 		h = mix64(h, (uint64_t)city.l1_z);
@@ -322,7 +263,7 @@ bool GigantCityGenerator::_corridor_between(const CityAnchor &p_a, const CityAnc
 		hi = &p_a;
 	}
 	uint64_t h = domain(LBL_CORRIDOR);
-	h = mix64(h, (uint64_t)CITY_ALGORITHM_VERSION);
+	h = mix64(h, (uint64_t)LEGACY_CITY_ALGORITHM_VERSION);
 	h = mix64(h, (uint64_t)world_seed);
 	h = mix64(h, (uint64_t)lo->l1_x);
 	h = mix64(h, (uint64_t)lo->l1_z);
@@ -398,7 +339,7 @@ bool GigantCityGenerator::_street_segment_exists(const std::vector<CityAnchor> &
 		skip = 0.10;
 	}
 	uint64_t h = domain(LBL_STREET);
-	h = mix64(h, (uint64_t)CITY_ALGORITHM_VERSION);
+	h = mix64(h, (uint64_t)LEGACY_CITY_ALGORITHM_VERSION);
 	h = mix64(h, (uint64_t)world_seed);
 	h = mix64(h, (uint64_t)p_bx_a);
 	h = mix64(h, (uint64_t)p_bz_a);
@@ -448,6 +389,11 @@ double GigantCityGenerator::_surface_weight(const std::vector<CityAnchor> &p_cit
 			best = w;
 		}
 	}
+	if (uses_city_layout()) {
+		const auto authored = _authored_surface(p_cities, p_wx, p_wz);
+		// Urban streets are authored, including the space within each park.
+		return _layout_anchor(p_cities, p_wx, p_wz) ? authored.road : best;
+	}
 	if (best >= 1.0) {
 		return best;
 	}
@@ -483,6 +429,186 @@ double GigantCityGenerator::_surface_weight(const std::vector<CityAnchor> &p_cit
 }
 
 // ---- 区块负载生成（ADR-16 §2/§9）----
+
+const GigantCityGenerator::CityAnchor *GigantCityGenerator::_layout_anchor(
+		const std::vector<CityAnchor> &p_cities, double p_x, double p_z) const {
+	const CityAnchor *best = nullptr;
+	double best_distance = std::numeric_limits<double>::infinity();
+	for (const CityAnchor &city : p_cities) {
+		const double x = p_x - city.ax;
+		const double z = p_z - city.az;
+		if (gigant::CityLayout::in_core(x, z)) {
+			return &city;
+		}
+		const double distance = x * x + z * z;
+		if (distance <= city.radius * city.radius && distance < best_distance) {
+			best_distance = distance;
+			best = &city;
+		}
+	}
+	return best;
+}
+
+gigant::CityLayout::Surface GigantCityGenerator::_authored_surface(
+		const std::vector<CityAnchor> &p_cities, double p_x, double p_z) const {
+	const CityAnchor *anchor = _layout_anchor(p_cities, p_x, p_z);
+	return anchor ? height->get_city_layout()->sample(p_x - anchor->ax, p_z - anchor->az)
+				  : gigant::CityLayout::Surface{};
+}
+
+std::vector<GigantTerrainHeight::CityAnchor> GigantCityGenerator::layout_sites(int64_t p_chunk_x, int64_t p_chunk_z) const {
+	std::vector<CityAnchor> sites;
+	if (uses_city_layout()) {
+		_gather_cities(p_chunk_x, p_chunk_z, sites);
+	}
+	return sites;
+}
+
+Vector3 GigantCityGenerator::sample_layout_surface(double p_x, double p_z) const {
+	if (!uses_city_layout()) {
+		return Vector3();
+	}
+	std::vector<CityAnchor> cities;
+	_gather_cities(floor_div_i64(int64_t(std::floor(p_x)), CHUNK_M),
+			floor_div_i64(int64_t(std::floor(p_z)), CHUNK_M), cities);
+	const auto sample = _authored_surface(cities, p_x, p_z);
+	return Vector3(sample.road, sample.urban, sample.water);
+}
+
+void GigantCityGenerator::_authored_buildings(int64_t p_chunk_x, int64_t p_chunk_z,
+		const std::vector<CityAnchor> &p_cities, std::vector<Building> *p_logic, Array &r_buildings,
+		Array &r_decorations, Array &r_proxies, int64_t (&r_categories)[4]) const {
+	const gigant::CityLayout &layout = *height->get_city_layout();
+	const double left = double(p_chunk_x * CHUNK_M);
+	const double top = double(p_chunk_z * CHUNK_M);
+	const int64_t bx = floor_div_i64(p_chunk_x, 2);
+	const int64_t bz = floor_div_i64(p_chunk_z, 2);
+	const bool emit_proxy = !p_logic && (p_chunk_x - bx * 2 == 1) && (p_chunk_z - bz * 2 == 1);
+	const double proxy_left = double(bx * BLOCK_M);
+	const double proxy_top = double(bz * BLOCK_M);
+	const double query_left = emit_proxy ? proxy_left : left;
+	const double query_top = emit_proxy ? proxy_top : top;
+	int64_t proxy_count = 0;
+	double max_height = 0.0;
+	struct ProxySample {
+		uint64_t id = 0;
+		double x = 0.0;
+		double z = 0.0;
+		const gigant::CityLayout::Lot *lot = nullptr;
+	};
+	std::vector<ProxySample> samples;
+	for (const CityAnchor &anchor : p_cities) {
+		const double reach = std::max(anchor.radius, gigant::CityLayout::WIDTH * 0.5);
+		if (std::abs(left + CHUNK_M / 2 - anchor.ax) > reach + BLOCK_M ||
+				std::abs(top + CHUNK_M / 2 - anchor.az) > reach + BLOCK_M) {
+			continue;
+		}
+		layout.query(query_left - anchor.ax, query_top - anchor.az, left + CHUNK_M - anchor.ax,
+				top + CHUNK_M - anchor.az,
+				[&](const gigant::CityLayout::Lot &lot, uint32_t index, int64_t tx, int64_t tz, double x, double z) {
+			const double wx = x + anchor.ax;
+			const double wz = z + anchor.az;
+			if (_layout_anchor(p_cities, wx, wz) != &anchor) {
+				return;
+			}
+			uint64_t id = mix64(domain(LBL_BUILDING_ID), BUILDING_ID_VERSION);
+			for (int64_t key : {world_seed, anchor.l1_x, anchor.l1_z, tx, tz, int64_t(index)}) {
+				id = mix64(id, uint64_t(key));
+			}
+			id = sm64(id);
+			if (!lot.decoration() && emit_proxy) {
+				++proxy_count;
+				max_height = std::max(max_height, double(lot.height));
+				samples.push_back({id, wx, wz, &lot});
+			}
+			if ((p_logic && lot.decoration()) || wx < left || wz < top) {
+				return;
+			}
+			const double ground = lot.model == gigant::CityLayout::BRIDGE_MODEL
+					? height->sample_world_before_river(wx, wz) : _height_at(wx, wz);
+			const double base = ground + lot.lift;
+			const int category = lot.category();
+			const int floors = std::max(1, int(std::lround(lot.height / (category == CAT_INDUSTRIAL ? 4.5 : 3.1))));
+			const int durability = 60 + category * 20 + floors * 4 + int(id & 31);
+			if (p_logic) {
+				p_logic->push_back({id, wx, wz, lot.width, lot.depth, lot.height, base, durability,
+						category, floors, lot.heading});
+				return;
+			}
+			Dictionary b;
+			b["id"] = int64_t(id);
+			b["category"] = category;
+			b["category_name"] = String(category_name(category));
+			b["block_x"] = bx;
+			b["block_z"] = bz;
+			b["lot"] = int64_t(index);
+			b["chunk_x"] = p_chunk_x;
+			b["chunk_z"] = p_chunk_z;
+			b["pos_wx"] = wx;
+			b["pos_wz"] = wz;
+			b["size_w"] = lot.width;
+			b["size_d"] = lot.depth;
+			b["height_m"] = lot.height;
+			b["floors"] = floors;
+			b["floor_height_m"] = lot.height / floors;
+			b["orient_deg"] = lot.heading;
+			b["base_h"] = base;
+			b["surface_lift"] = lot.lift;
+			b["durability"] = durability;
+			b["archetype"] = gigant::CityLayout::MODEL_BASE + lot.model;
+			b["roof_color"] = Color::hex(lot.color);
+			if (lot.decoration()) {
+				b["decoration"] = true;
+				r_decorations.append(b);
+			} else {
+				r_buildings.append(b);
+				++r_categories[category];
+			}
+		});
+	}
+	if (emit_proxy && proxy_count > 0) {
+		const double center_x = proxy_left + BLOCK_M * 0.5;
+		const double center_z = proxy_top + BLOCK_M * 0.5;
+		Dictionary proxy;
+		proxy["block_x"] = bx;
+		proxy["block_z"] = bz;
+		proxy["zone"] = ZONE_RESIDENTIAL;
+		proxy["zone_name"] = String(zone_name(ZONE_RESIDENTIAL));
+		proxy["base_h"] = _height_at(center_x, center_z);
+		proxy["origin_wx"] = proxy_left;
+		proxy["origin_wz"] = proxy_top;
+		proxy["size_m"] = BLOCK_M;
+		proxy["building_count"] = proxy_count;
+		proxy["height_max"] = max_height;
+		PackedInt64Array ids;
+		PackedInt32Array colors;
+		PackedFloat32Array poses;
+		ids.resize(proxy_count);
+		colors.resize(proxy_count);
+		poses.resize(proxy_count * FAR_LOT_STRIDE);
+		int64_t *id_data = ids.ptrw();
+		int32_t *color_data = colors.ptrw();
+		float *pose_data = poses.ptrw();
+		for (size_t index = 0; index < samples.size(); ++index) {
+			const ProxySample &sample = samples[index];
+			id_data[index] = int64_t(sample.id);
+			color_data[index] = int32_t(sample.lot->color);
+			// Block-relative coordinates preserve the lot's position at large world coordinates.
+			float *pose = pose_data + index * FAR_LOT_STRIDE;
+			pose[0] = float(sample.x - proxy_left);
+			pose[1] = float(_height_at(sample.x, sample.z) + sample.lot->lift);
+			pose[2] = float(sample.z - proxy_top);
+			pose[3] = sample.lot->width;
+			pose[4] = sample.lot->height;
+			pose[5] = sample.lot->depth;
+			pose[6] = sample.lot->heading;
+		}
+		proxy["lot_ids"] = ids;
+		proxy["lot_colors"] = colors;
+		proxy["lot_poses"] = poses;
+		r_proxies.append(proxy);
+	}
+}
 
 Dictionary GigantCityGenerator::generate_chunk(int64_t p_chunk_x, int64_t p_chunk_z) const {
 	return _generate_chunk(p_chunk_x, p_chunk_z, nullptr);
@@ -533,6 +659,36 @@ std::pair<double, double> GigantCityGenerator::SurfaceQuery::sample(int64_t p_wx
 	const double wx = p_wx;
 	const double wz = p_wz;
 	const double half = p_spacing * 0.5;
+	if (city.uses_city_layout() && p_spacing <= 128) {
+		double urban = 0.0;
+		double road = 0.0;
+		if (p_spacing <= 2) {
+			const auto surface = city._authored_surface(region.cities, wx, wz);
+			urban = surface.urban;
+			road = surface.road;
+		} else {
+			for (double dz : {-half * 0.5, half * 0.5}) {
+				for (double dx : {-half * 0.5, half * 0.5}) {
+					const auto surface = city._authored_surface(region.cities, wx + dx, wz + dz);
+					urban += surface.urban * 0.25;
+					road += surface.road * 0.25;
+				}
+			}
+		}
+		const auto *anchor = city._layout_anchor(region.cities, wx, wz);
+		if (anchor && p_spacing >= 8) {
+			const double distance = city.height->get_city_layout()->arterial_distance(wx - anchor->ax, wz - anchor->az);
+			const double prominence = road_falloff(distance, p_spacing * 0.19, p_spacing * 0.55);
+			road = std::max(road, prominence * std::clamp(1.04 - p_spacing / 210.0, 0.34, 0.97));
+		}
+		if (!anchor) {
+			for (const auto &corridor : region.corridors) {
+				const double d = city._corridor_dist(corridor, wx, wz);
+				road = std::max(road, road_falloff(d, CORRIDOR_HALF_M, CORRIDOR_FALLOFF_M + half * 0.5));
+			}
+		}
+		return {road, urban};
+	}
 	double urban = 0.0;
 	for (const auto &anchor : region.cities) {
 		const double dx = std::abs(double(anchor.ax) - wx);
@@ -692,6 +848,7 @@ Dictionary GigantCityGenerator::_generate_chunk(int64_t p_chunk_x, int64_t p_chu
 	const double oz = (double)(p_chunk_z * CHUNK_M);
 
 	Array buildings;
+	Array decorations;
 	Array proxies;
 	Array bridges;
 	int64_t cat_counts[4] = { 0, 0, 0, 0 };
@@ -710,7 +867,9 @@ Dictionary GigantCityGenerator::_generate_chunk(int64_t p_chunk_x, int64_t p_chu
 	double block_base_h = 0.0;
 
 	zone = _zone_at(cities, bcx, bcz);
-	if (zone != ZONE_WILDERNESS && _block_buildable(bcx, bcz, block_base_h)) {
+	if (uses_city_layout()) {
+		_authored_buildings(p_chunk_x, p_chunk_z, cities, p_buildings_only, buildings, decorations, proxies, cat_counts);
+	} else if (zone != ZONE_WILDERNESS && _block_buildable(bcx, bcz, block_base_h)) {
 		// 槽位网格（ADR-16 §8.1）。
 		int64_t lot_n = 4;
 		switch (zone) {
@@ -746,7 +905,7 @@ Dictionary GigantCityGenerator::_generate_chunk(int64_t p_chunk_x, int64_t p_chu
 
 				// 槽位哈希链（block + lot → 属性流；与查询区块无关，两半区块同源）。
 				uint64_t hl = domain(LBL_LOT);
-				hl = mix64(hl, (uint64_t)CITY_ALGORITHM_VERSION);
+				hl = mix64(hl, (uint64_t)LEGACY_CITY_ALGORITHM_VERSION);
 				hl = mix64(hl, (uint64_t)world_seed);
 				hl = mix64(hl, (uint64_t)bx);
 				hl = mix64(hl, (uint64_t)bz);
@@ -806,7 +965,7 @@ Dictionary GigantCityGenerator::_generate_chunk(int64_t p_chunk_x, int64_t p_chu
 				// 永久建筑 ID（ADR-16 §8.4）：BUILDING_ID_VERSION + seed + 全局街区坐标 + 槽位；
 				// 严禁加载顺序/计数器参与（结构性保证：无跨调用状态）。
 				uint64_t hid = domain(LBL_BUILDING_ID);
-				hid = mix64(hid, (uint64_t)BUILDING_ID_VERSION);
+				hid = mix64(hid, (uint64_t)LEGACY_BUILDING_ID_VERSION);
 				hid = mix64(hid, (uint64_t)world_seed);
 				hid = mix64(hid, (uint64_t)bx);
 				hid = mix64(hid, (uint64_t)bz);
@@ -980,9 +1139,12 @@ Dictionary GigantCityGenerator::_generate_chunk(int64_t p_chunk_x, int64_t p_chu
 
 	out["chunk_x"] = p_chunk_x;
 	out["chunk_z"] = p_chunk_z;
-	out["city_version"] = CITY_ALGORITHM_VERSION;
-	out["id_version"] = BUILDING_ID_VERSION;
+	out["city_version"] = uses_city_layout() ? CITY_ALGORITHM_VERSION : LEGACY_CITY_ALGORITHM_VERSION;
+	out["id_version"] = uses_city_layout() ? BUILDING_ID_VERSION : LEGACY_BUILDING_ID_VERSION;
 	out["buildings"] = buildings;
+	if (uses_city_layout()) {
+		out["decorations"] = decorations;
+	}
 	out["block_proxies"] = proxies;
 	out["bridges"] = bridges;
 	out["corridors"] = corridor_dicts;
@@ -1118,8 +1280,8 @@ Dictionary GigantCityGenerator::get_stats() const {
 	Dictionary out;
 	out["initialized"] = initialized;
 	out["world_seed"] = world_seed;
-	out["city_algorithm_version"] = CITY_ALGORITHM_VERSION;
-	out["building_id_version"] = BUILDING_ID_VERSION;
+	out["city_algorithm_version"] = uses_city_layout() ? CITY_ALGORITHM_VERSION : LEGACY_CITY_ALGORITHM_VERSION;
+	out["building_id_version"] = uses_city_layout() ? BUILDING_ID_VERSION : LEGACY_BUILDING_ID_VERSION;
 	out["l1_cell_m"] = L1_CELL_M;
 	out["block_m"] = BLOCK_M;
 	out["surface_cells_per_side"] = SURFACE_N;
@@ -1130,6 +1292,11 @@ Dictionary GigantCityGenerator::get_stats() const {
 	out["anchor_max_grade"] = ANCHOR_MAX_GRADE;
 	out["block_river_reject_m"] = BLOCK_RIVER_REJECT_M;
 	out["block_max_grade"] = BLOCK_MAX_GRADE;
+	if (uses_city_layout()) {
+		out["layout_buildings"] = height->get_city_layout()->building_count();
+		out["layout_period_x_m"] = gigant::CityLayout::WIDTH;
+		out["layout_period_z_m"] = gigant::CityLayout::DEPTH;
+	}
 	return out;
 }
 
@@ -1154,6 +1321,8 @@ int64_t GigantCityGenerator::get_surface_cells_per_side() {
 }
 
 void GigantCityGenerator::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("uses_city_layout"), &GigantCityGenerator::uses_city_layout);
+	ClassDB::bind_method(D_METHOD("sample_layout_surface", "x", "z"), &GigantCityGenerator::sample_layout_surface);
 	ClassDB::bind_method(D_METHOD("setup", "world_seed", "height"), &GigantCityGenerator::setup);
 	ClassDB::bind_method(D_METHOD("generate_chunk", "chunk_x", "chunk_z"),
 			&GigantCityGenerator::generate_chunk);

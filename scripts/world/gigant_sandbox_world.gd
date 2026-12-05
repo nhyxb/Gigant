@@ -13,14 +13,14 @@ const RING_S0 := 1
 const RING_S1 := 2
 enum CityDetail { BUILDINGS, PROXIES, SURFACE }
 const SKY_SHADER := preload("res://assets/shaders/gigant_sky.gdshader")
+const CITY_COLOR_ATLAS := preload("res://data/city/tokyo_color_v1.png")
 const TERRAIN_SHADER := preload("res://assets/shaders/gigant_terrain_clipmap.gdshader")
-const FOOTPRINT_SHADER := preload("res://assets/shaders/gigant_footprint.gdshader")
 const DUST_SHADER := preload("res://assets/shaders/gigant_impact_dust.gdshader")
 const CLOUD_SHADER := preload("res://assets/shaders/gigant_transition_clouds.gdshader")
 const RIPPLE_SHADER := preload("res://assets/shaders/gigant_impact_ripple.gdshader")
 # ADR-20 表现层附录 §2: city tiers by giant height, in metres.
 const PALETTE_HEIGHT_M := 400.0
-const PROXY_HEIGHT_M := 800.0
+const LAST_SINGLE_BUILDING_HEIGHT_M := 1600.0
 const SURFACE_HEIGHT_M := 6400.0
 # Relief fades by this factor for every doubling above 3,200 m, reached at 6,400 m.
 const RELIEF_DECAY := 0.72
@@ -61,8 +61,10 @@ var metrics_scroll_usec := 0
 var metrics_horizon_usec := 0
 var metrics_surface_flush_usec := 0
 var _sky_blend := 0.0
+var _terrain_view_far_m := 0.0
 var _clouds := MeshInstance3D.new()
 var _cloud_material: ShaderMaterial
+var _building_shadow_zone := Vector4(INF, INF, 0.0, 0.0)
 
 
 func setup(force_whitebox: bool) -> bool:
@@ -72,6 +74,9 @@ func setup(force_whitebox: bool) -> bool:
 		push_error("Gigant quality profile: %s" % profile.get_last_errors())
 		return false
 	height.world_seed = WORLD_SEED
+	if not height.load_city_layout("res://data/city/tokyo_v1.gcity", "res://data/city/tokyo_surface_v1.gmask"):
+		push_error("Main could not load the ADR-23 nine-district city")
+		return false
 	if not city.setup(WORLD_SEED, height) or not authority.setup(city, height, WORLD_SEED):
 		return false
 	EnvironmentPreset.apply_preset(environment, sun, profile, mobile)
@@ -86,6 +91,7 @@ func setup(force_whitebox: bool) -> bool:
 	terrain.setup(WORLD_SEED, TERRAIN_SHADER, height, 6 if mobile else 8, 0, 0, Vector3.ZERO)
 	terrain.set_world_core(authority)
 	terrain.set_regional_city_surface(city, true)
+	terrain.set_city_color_atlas(CITY_COLOR_ATLAS)
 	city_renderer.set_height_authority(height)
 	city_renderer.set_world_core(authority)
 	if mobile:
@@ -93,7 +99,8 @@ func setup(force_whitebox: bool) -> bool:
 	else:
 		city_renderer.configure_lod_distances(48.0, 140.0, 360.0, false)
 	catalog_report = Catalog.load_and_register(city_renderer,
-			"res://assets/external/LowPolyJapaneseTownBuildings", force_whitebox, mobile)
+			"res://assets/external/LowPolyJapaneseTownBuildings", force_whitebox, mobile, true, true, true,
+			profile.get_s0_fine_render_radius_m())
 	if not stream.setup(profile, height):
 		return false
 	stream.set_city_generator(city)
@@ -114,7 +121,7 @@ func setup(force_whitebox: bool) -> bool:
 func _setup_presentation() -> void:
 	footprints.name = "Footprints"
 	add_child(footprints)
-	footprints.setup(FOOTPRINT_SHADER, profile.get_footprint_cell_budget(), FOOTPRINT_MIN_PIXELS)
+	footprints.setup(profile.get_footprint_cell_budget(), FOOTPRINT_MIN_PIXELS)
 	footprints.set_terrain(terrain)
 	footprints.set_world_core(authority)
 
@@ -166,8 +173,6 @@ func present_impacts(impacts: Array) -> void:
 	var ruins := city_renderer.apply_destruction(impacts)
 	if not ruins.is_empty():
 		ruins_requested.emit(ruins)
-	# New craters change the surface under outlines that are already drawn.
-	footprints.invalidate()
 	for impact: Dictionary in impacts:
 		effects.present_impact(impact, _observer_height_m)
 	impacts_resolved.emit(impacts)
@@ -178,17 +183,28 @@ func local_point(coord: Dictionary) -> Vector3:
 
 
 func update_view(actor: Node3D, camera: Camera3D, view_transform: Transform3D, giant_height_m := 0.0,
-		delta := 1.0 / 60.0, visual_height_m := -1.0, measure := false) -> void:
+		delta := 1.0 / 60.0, visual_height_m := -1.0, measure := false, actor_far_m := 0.0) -> void:
 	var center := origin.global_from_local(actor.global_position)
 	var camera_position := view_transform.origin
 	var view := origin.global_from_local(camera_position)
 	var giant_observer := giant_height_m > 0.0
 	var focus := actor.get_global_transform_interpolated().origin if giant_observer else camera_position
+	var far_city_material: ShaderMaterial = catalog_report["s1_proxy_mat"]
+	var shadow_zone := Vector4(focus.x, focus.z, Catalog.KENNEY_SHADOW_START_M, Catalog.KENNEY_SHADOW_END_M)
+	if shadow_zone != _building_shadow_zone:
+		_building_shadow_zone = shadow_zone
+		for material: ShaderMaterial in catalog_report["authored_shadow_materials"]:
+			material.set_shader_parameter("u_building_shadow_zone", shadow_zone)
+		var ring_radius := profile.get_s1_far_lod_radius_m()
+		far_city_material.set_shader_parameter("u_far_lot_range",
+				Vector4(focus.x, focus.z, ring_radius * 0.56, ring_radius - 120.0))
 	_observer_height_m = giant_height_m
 	set_city_view(giant_height_m)
 	var visual_height := giant_height_m if visual_height_m < 0.0 else visual_height_m
+	var atlas_blend := smoothstep(450.0, 800.0, visual_height)
+	terrain.set_city_color_blend(atlas_blend)
 	var proxy_blend := smoothstep(3300.0, 6300.0, visual_height)
-	(catalog_report["s1_proxy_mat"] as ShaderMaterial).set_shader_parameter("u_surface_blend", proxy_blend)
+	far_city_material.set_shader_parameter("u_surface_blend", proxy_blend)
 	_city_commit_peak = maxi(_city_commit_peak, _city_commit_count)
 	_city_commit_count = 0
 	_city_commit_deadline = Time.get_ticks_usec() + (1600 if mobile else 3500)
@@ -203,12 +219,15 @@ func update_view(actor: Node3D, camera: Camera3D, view_transform: Transform3D, g
 	if measure:
 		metrics_scroll_usec = Time.get_ticks_usec() - started
 		started = Time.get_ticks_usec()
-	_update_camera_range(camera, camera_position, giant_observer)
+	_update_camera_range(camera, camera_position, giant_observer, actor_far_m)
 	if measure:
 		metrics_horizon_usec = Time.get_ticks_usec() - started
 	_update_macro_view(visual_height, camera_position, view, camera.far, delta)
 	stream.set_center_global(center["chunk_x"], center["chunk_z"], center["offset"])
-	city_renderer.update_camera_global(view["chunk_x"], view["chunk_z"], view["offset"])
+	var lod_height := visual_height if giant_observer else 0.0
+	var focus_offset := Vector2(focus.x - camera_position.x, focus.z - camera_position.z)
+	city_renderer.update_camera_global(view["chunk_x"], view["chunk_z"], view["offset"], lod_height,
+			focus_offset.length(), focus_offset, delta)
 	_update_footprints(camera, view_transform)
 	var effect_origin: Vector3 = origin.get_origin_offset()
 	effects.set_origin(origin.get_origin_chunk_x(), origin.get_origin_chunk_z(), effect_origin)
@@ -223,11 +242,11 @@ func update_view(actor: Node3D, camera: Camera3D, view_transform: Transform3D, g
 
 
 func _update_footprints(camera: Camera3D, view_transform: Transform3D) -> void:
-	# Outlines of every scale share one draw; small or distant ones drop out by
-	# projected size before any geometry is produced (ADR-20 表现层附录 §4).
+	# Select projected marks before their details are shaded by the Clipmap.
 	var size := camera.get_viewport().get_visible_rect().size
 	var pixels_per_metre := size.y / (2.0 * tan(deg_to_rad(camera.fov * 0.5)))
-	footprints.update_view(view_transform, pixels_per_metre, size, camera.far,
+	var outline_far_m := minf(camera.far, _terrain_view_far_m) if _terrain_view_far_m > 0.0 else camera.far
+	footprints.update_view(view_transform, pixels_per_metre, size, outline_far_m,
 			origin.get_origin_chunk_x(), origin.get_origin_chunk_z(), origin.get_origin_offset())
 
 
@@ -286,7 +305,7 @@ func prepare_tier_view(target_height: float) -> void:
 
 
 func _is_palette_height(giant_height_m: float) -> bool:
-	return giant_height_m >= PALETTE_HEIGHT_M and giant_height_m < PROXY_HEIGHT_M
+	return giant_height_m >= PALETTE_HEIGHT_M and giant_height_m <= LAST_SINGLE_BUILDING_HEIGHT_M
 
 
 ## Publish queued near-field geometry with one shared budget per rendered frame.
@@ -330,8 +349,8 @@ func set_city_view(giant_height_m: float) -> void:
 		_city_detail = detail
 		_prefetch_detail = detail
 		stream.set_city_detail(detail)
-	# At 400 m a ring of LOD2 palette buildings surrounds the giant; at 800 m and
-	# above single buildings give way to the block proxies.
+	# At 400 m a smaller ring keeps single buildings around the giant.
+	# Legacy catalog entries use palette LOD2 in this ring.
 	var palette := _is_palette_height(giant_height_m)
 	if palette != _palette_ring:
 		_palette_ring = palette
@@ -339,7 +358,8 @@ func set_city_view(giant_height_m: float) -> void:
 		city_renderer.set_palette_only(palette)
 
 
-func _update_camera_range(camera: Camera3D, camera_position: Vector3, giant_observer: bool) -> void:
+func _update_camera_range(camera: Camera3D, camera_position: Vector3, giant_observer: bool,
+		actor_far_m := 0.0) -> void:
 	var eye_height := maxf(camera_position.y - ground_at(camera_position), 1.0)
 	var size := camera.get_viewport().get_visible_rect().size
 	var aspect := size.x / maxf(size.y, 1.0)
@@ -350,36 +370,43 @@ func _update_camera_range(camera: Camera3D, camera_position: Vector3, giant_obse
 	var target_far := maxf(2600.0, (eye_height + 320.0) * 6.0) if giant_observer else 9500.0
 	var coverage := terrain.update_horizon(target_far * frustum_radius_per_meter, not giant_observer)
 	camera.near = maxf(0.30, eye_height / 4096.0) if giant_observer else 0.06
-	camera.far = maxf(camera.near + 1.0, minf(target_far, coverage / frustum_radius_per_meter))
-	terrain.set_horizon_far(camera.far if giant_observer else 0.0)
+	_terrain_view_far_m = maxf(camera.near + 1.0, minf(target_far, coverage / frustum_radius_per_meter))
+	# Extend only depth, not streaming, so buildings and ground still occlude
+	# the oversized avatar naturally. Reuse the terrain's sky-edge blend rather
+	# than showing the rectangular outer ring behind the newly visible giant.
+	camera.far = _terrain_view_far_m if giant_observer else maxf(_terrain_view_far_m, actor_far_m)
+	if giant_observer:
+		terrain.set_horizon_far(_terrain_view_far_m)
+	elif camera.far > _terrain_view_far_m + 0.05:
+		# Negative carries the real horizontal terrain coverage, not the old
+		# conservative depth cap. Keep drawing the already-loaded coarse land
+		# beneath distant scenery and fade only its final edge into the sky.
+		terrain.set_horizon_far(-coverage)
+	else:
+		terrain.set_horizon_far(0.0)
 
 
 func _pick_spawn() -> Dictionary:
 	var nearest := city.find_city_near(0, 0, 3)
-	var x := snappedf(float(nearest.get("anchor_wx", 0.0)), 128.0)
-	var z := snappedf(float(nearest.get("anchor_wz", 0.0)), 128.0)
-	var selected := Vector3(x, 0.0, z)
+	var center := Vector2(float(nearest.get("anchor_wx", 0.0)), float(nearest.get("anchor_wz", 0.0)))
+	var target := center + Vector2(0.0, -91.0)
+	var selected := target
 	var best := -INF
-	# The grid intersections form walkable street starts. Prefer dry ground and
-	# a populated block facing +Z, the default view for both identities.
-	for ix in range(-3, 4):
-		for iz in range(-3, 4):
-			var point := Vector3(x + ix * 128.0, 0.0, z + iz * 128.0)
-			point.y = height.sample_world_base(point.x, point.z)
-			var up_street := height.sample_world_base(point.x, point.z + 42.0)
-			var cross_street := height.sample_world_base(point.x + 8.0, point.z)
-			if absf(point.y - up_street) > 3.0 or absf(point.y - cross_street) > 1.2:
+	# The central avenue is the first candidate. Offset samples keep the
+	# spawn on an actual dry road even when the nearest anchor moves.
+	for z in range(-32, 33, 2):
+		for x in range(-32, 33, 2):
+			var point := target + Vector2(x, z)
+			var surface := city.sample_layout_surface(point.x, point.y)
+			if surface.x < 0.83 or surface.z > 0.12:
 				continue
-			var cx := floori(point.x / CHUNK_M)
-			var cz := floori(point.z / CHUNK_M)
-			var buildings: Array = city.generate_chunk(cx, cz)["buildings"]
-			var score := minf(buildings.size(), 10) * 1.8 - (absf(ix) + absf(iz)) * 1.4
-			score += minf(point.y, 4.0) - absf(point.y - up_street)
+			var base_y := height.sample_world_base(point.x, point.y)
+			var forward_y := height.sample_world_base(point.x, point.y + 3.0)
+			var score := surface.x * 8.0 - Vector2(x, z).length() * 0.11 - absf(forward_y - base_y) * 3.0
 			if score > best:
 				best = score
 				selected = point
-	selected.y = height.sample_world_base(selected.x, selected.z)
-	return origin.global_from_local(selected)
+	return origin.global_from_local(Vector3(selected.x, height.sample_world_base(selected.x, selected.y), selected.y))
 
 
 func _on_origin_shifted(offset: Vector3) -> void:
@@ -405,6 +432,8 @@ func _commit_city_chunk(ring: int, chunk_x: int, chunk_z: int, payload: Dictiona
 	elif ring == RING_S1:
 		city_renderer.on_s1_chunk_loaded(chunk_x, chunk_z, payload)
 	else:
+		return
+	if city.uses_city_layout():
 		return
 	var counts: Dictionary = payload["counts"]
 	var surface: PackedFloat32Array = payload["surface_control"]

@@ -105,6 +105,7 @@ func choose_role(next_role: int) -> bool:
 	simulation.attach_world_core(world.authority)
 	giant.setup(world.height, world.origin, model_paths, world.authority)
 	if next_role == Role.GIANT:
+		giant.prepare_first_person()
 		_giant_presentation = GiantPresentation.new()
 		add_child(_giant_presentation)
 		_giant_presentation.setup(world.sun, world.environment.environment)
@@ -122,7 +123,7 @@ func choose_role(next_role: int) -> bool:
 		Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
 	if _role == Role.HUMAN:
 		_pitch = 0.28
-		hud.update_human(false)
+		hud.update_human(simulation.get_state(), false)
 	else:
 		simulation.step_controlled(0.0, Vector2.ZERO)
 	return true
@@ -237,7 +238,8 @@ func _physics_process(delta: float) -> void:
 		giant.set_render_spaces(
 				_giant_presentation.foreground if visual_height >= GiantPresentation.FOREGROUND_HEIGHT_M else null,
 				_giant_presentation.silhouette if visual_height >= GiantPresentation.SHADOW_HEIGHT_M else null)
-	giant.present(state, delta)
+	var observer_at := camera.global_position if _role == Role.HUMAN else Vector3.INF
+	giant.present(state, delta, observer_at, camera.fov, get_viewport().get_visible_rect().size.y)
 	var impacts := world.authority.drain_impacts()
 	world.present_impacts(impacts)
 	for impact: Dictionary in impacts:
@@ -254,7 +256,7 @@ func _physics_process(delta: float) -> void:
 			audio.append_array(world.authority.advance_sound(0.0))
 			if not audio.is_empty():
 				sound_triggers_ready.emit(audio)
-		hud.update_human(third_person)
+		hud.update_human(state, third_person)
 	else:
 		hud.update_giant(state, giant_third_person)
 	var controlled_origin := human.global_position if _role == Role.HUMAN else giant.global_position
@@ -270,9 +272,13 @@ func _process(delta: float) -> void:
 	var giant_observer := _role == Role.GIANT
 	var view := camera.get_global_transform_interpolated()
 	var view_start := Time.get_ticks_usec() if _metrics_enabled else 0
+	var actor_far := 0.0
+	if _role == Role.HUMAN:
+		var size := get_viewport().get_visible_rect().size
+		actor_far = giant.human_actor_far(view, camera.fov, size.x / maxf(size.y, 1.0))
 	world.update_view(giant if giant_observer else human, camera, view,
 			giant.collision_height_m if giant_observer else 0.0, delta,
-			giant.interpolated_visual_height() if giant_observer else 0.0, _metrics_enabled)
+			giant.interpolated_visual_height() if giant_observer else 0.0, _metrics_enabled, actor_far)
 	var present_start := Time.get_ticks_usec() if _metrics_enabled else 0
 	_update_shake(delta)
 	if _giant_presentation:
@@ -323,15 +329,22 @@ func _apply_action(action: StringName) -> void:
 			third_person = not third_person
 		else:
 			giant_third_person = not giant_third_person
+			camera.set_cull_mask_value(Actor.FIRST_PERSON_HIDDEN_LAYER, giant_third_person)
+			_giant_presentation.foreground_camera.set_cull_mask_value(
+					Actor.FIRST_PERSON_HIDDEN_LAYER, giant_third_person)
+			giant.set_first_person(not giant_third_person)
 			_camera_eye_y = NAN
-	elif _role == Role.GIANT:
-		match action:
-			&"down":
-				if simulation.request_tier_step(-1):
-					world.prepare_tier_view(simulation.get_state()["target_height_m"])
-			&"up":
-				simulation.request_tier_step(1)
-			&"sit":
+		return
+	# ADR-22: 人类观察者同样按相邻档调节巨人身高，L1 的原子切档路径不变。
+	match action:
+		&"down":
+			if simulation.request_tier_step(-1) and _role == Role.GIANT:
+				# Only the giant identity re-declares the city view it is about to inhabit.
+				world.prepare_tier_view(simulation.get_state()["target_height_m"])
+		&"up":
+			simulation.request_tier_step(1)
+		&"sit":
+			if _role == Role.GIANT:
 				simulation.request_sit_toggle()
 
 
@@ -355,6 +368,12 @@ func _move_human(direction: Vector3, delta: float) -> void:
 	human.velocity.x = direction.x * HUMAN_SPEED
 	human.velocity.z = direction.z * HUMAN_SPEED
 	human.velocity.y = maxf(human.velocity.y - 16.0 * delta, -25.0)
+	if direction.length_squared() > 0.001 and delta > 0.0:
+		var waist := human.global_position + Vector3.UP * 0.55
+		var forward := waist + Vector3(human.velocity.x, 0.0, human.velocity.z) * delta
+		var allowed := world.city_renderer.clip_camera_local(waist, forward, 0.30)
+		human.velocity.x = (allowed.x - waist.x) / delta
+		human.velocity.z = (allowed.z - waist.z) / delta
 	human.move_and_slide()
 	if human.is_on_floor():
 		return
@@ -432,15 +451,12 @@ func _update_camera(state: Dictionary, delta: float) -> void:
 		camera.fov = 72.0
 	else:
 		var height_m := float(state["visual_scale"]) * 50.0
-		var eye_y := float(state["camera_height_m"])
 		if giant_third_person:
+			var eye_y := float(state["camera_height_m"])
 			eye.y += lerpf(eye_y, eye_y * 0.55, giant.sitting_amount)
 			pullback = Basis(Vector3.UP, _yaw).z * height_m * 0.88
 		else:
-			# The eye rests on the head bone and moves to the front of the face.
-			var head := giant.first_person_eye() * height_m
-			eye.y += lerpf(head.y, head.y * 0.55, giant.sitting_amount)
-			eye -= Basis(Vector3.UP, _yaw).z * head.z
+			eye = giant.to_global(giant.first_person_eye() * height_m)
 		camera.fov = state["camera_fov_degrees"]
 	var snap := is_nan(_camera_eye_y)
 	if snap:

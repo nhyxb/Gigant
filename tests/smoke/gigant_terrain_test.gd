@@ -57,7 +57,7 @@ func _process(_delta: float) -> bool:
 func _check_registration() -> void:
 	_expect(ClassDB.class_exists("GigantTerrainHeight"), "ClassDB 已注册 GigantTerrainHeight")
 	_expect(ClassDB.class_exists("GigantTerrain"), "ClassDB 已注册 GigantTerrain")
-	_expect(GigantTerrainHeight.get_version() == 1, "TERRAIN_HEIGHT_VERSION == 1")
+	_expect(GigantTerrainHeight.get_version() == 4, "当前 TERRAIN_HEIGHT_VERSION == 4（ADR-23）")
 	var shader := load(SHADER_PATH) as Shader
 	_expect(shader != null, "正式地形 shader 可加载（%s）" % SHADER_PATH)
 	if shader == null:
@@ -196,16 +196,25 @@ func _check_macro_relief() -> void:
 	_expect(near_max - near_min >= 8.0, "近域极差 ≥ 8 m（非超平坦，实际 %s）" % (near_max - near_min))
 	_expect(near_min >= -20.0 and near_max <= 40.0,
 			"近域高度在缓丘河谷量级 [-20, 40] m（实际 [%s, %s]）" % [near_min, near_max])
-	# 远域（≥ 4.5 km）：远景山脊 0–250 m（幅值满幅；ridge 层有 ≥ 100 m 样本且恒 ≤ 250 m）。
+	# Sample whole basins and mountain belts outside the radial gate.
 	var far_ridge_max := -1.0
-	var far_total_min := 1e9
-	for cz in range(7):
-		for k in range(7):
-			var layers: Dictionary = _height.sample_layers_global(80 + k * 9, cz * 11, Vector3(31.0, 0.0, 37.0))
-			far_ridge_max = max(far_ridge_max, float(layers["ridge"]))
-			far_total_min = min(far_total_min, float(layers["total"]))
-	print("[terrain] 远域 ridge 层最大贡献：%s m；远域总高最小 %s m" % [far_ridge_max, far_total_min])
-	_expect(far_ridge_max >= 100.0, "远域存在 ≥ 100 m 山脊贡献（实际 %s）" % far_ridge_max)
+	var plain := 0
+	var mountain := 0
+	var longest_plain_run := 0
+	for cz in range(80, 1648, 16):
+		var run := 0
+		for cx in range(-784, 784, 16):
+			var layers := _height.sample_layers_global(cx, cz, Vector3(31.0, 0.0, 37.0))
+			var ridge: float = layers.ridge
+			far_ridge_max = maxf(far_ridge_max, ridge)
+			plain += int(ridge <= 45.0)
+			mountain += int(ridge >= 180.0)
+			run = run + 1 if ridge <= 45.0 else 0
+			longest_plain_run = maxi(longest_plain_run, run)
+	print("[terrain] 远域平原样本=%d 山脉样本=%d 最长连续平原=%d km 峰值=%.1f m" %
+			[plain, mountain, longest_plain_run, far_ridge_max])
+	_expect(plain > 1200 and mountain > 200 and longest_plain_run >= 8,
+			"4.5 km 外有连续盆地和独立山脉带")
 	_expect(far_ridge_max <= 250.0 + 0.0001, "ridge 层幅值上限 250 m（实际 %s）" % far_ridge_max)
 	# 距离门控：1.5 km 内 ridge 恒为 0（近域缓丘河谷，外围成山）。
 	var near_ridge_nonzero := false
@@ -331,7 +340,7 @@ func _check_stats() -> void:
 	_expect(int(s["draw_calls"]) == LEVELS, "绘制调用 == 8（每级 1 个 MeshInstance）")
 	_expect(int(s["vram_bytes"]) == LEVELS * 129 * 129 * 4, "VRAM 高度纹理预算 == 8×129²×4 B")
 	_expect(int(s["world_seed"]) == SEED, "world_seed 透传")
-	_expect(int(s["terrain_height_version"]) == 1, "高度函数版本透传")
+	_expect(int(s["terrain_height_version"]) == GigantTerrainHeight.get_version(), "高度函数版本透传")
 	_expect(int(s["origin_shifts"]) == 2, "平移计数 == 2")
 	print("[terrain] 汇总：scrolls=%s full_regens=%s triangles=%s"
 			% [s["scrolls"], s["full_regens"], s["triangles"]])

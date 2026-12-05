@@ -56,11 +56,12 @@ func _capture_giant() -> void:
 	_expect(_sandbox.simulation.request_tier(0), "request direct return to 50 m")
 	world.prepare_tier_view(50.0)
 	await _wait(func() -> bool: return _sandbox.simulation.get_state().tier == 0, 1500, "direct descent")
-	await _wait(func() -> bool: return world._prefetched_city.is_empty() and world.city_renderer.get_stats().s0_ruins > 0,
-			1200, "bounded ruin mount")
+	await _wait(func() -> bool: return world._prefetched_city.is_empty() and _ring_settled(world, S0),
+			1200, "bounded near city mount")
 	await _shot("0050m-return")
 	if not target.is_empty():
-		await _detail_shot("0050m-rebuilt-ruins", _building_point(target), 48.0)
+		_expect(not world.city_renderer.lookup_building(target.id).exists, "the macro footprint stays cleared")
+		await _detail_shot("0050m-remaining-footprint", _building_point(target), 48.0)
 	print("[stage5] city batch peak=%d" % world._city_commit_peak)
 	_sandbox.queue_free()
 	await process_frame

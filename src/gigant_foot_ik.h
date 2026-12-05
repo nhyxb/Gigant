@@ -2,6 +2,7 @@
 #define GIGANT_FOOT_IK_H
 
 #include "gigant_terrain_height.h"
+#include "gigant_world_core.h"
 
 #include <godot_cpp/classes/physics_ray_query_parameters3d.hpp>
 #include <godot_cpp/classes/skeleton_modifier3d.hpp>
@@ -19,6 +20,7 @@ class GigantFootIK : public SkeletonModifier3D {
 
 public:
 	void set_terrain_height(const Ref<GigantTerrainHeight> &p_height);
+	void set_world_core(const Ref<GigantWorldCore> &p_core);
 	void set_origin_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset);
 	bool set_leg(int p_foot, int p_hip, int p_knee, int p_ankle);
 	bool set_sole(double p_length_m, double p_width_m, double p_drop_m, int p_points_per_foot);
@@ -26,6 +28,10 @@ public:
 	void set_foot_goal(int p_foot, bool p_override, const Vector3 &p_sole, bool p_grounded,
 			bool p_keep_pitch = false);
 	void set_world_transform_override(bool p_enabled, const Transform3D &p_transform);
+	/// The cached foot goals and the world transform override are stored in the local
+	/// frame of the floating origin. advance() defers the solve to later in the frame,
+	/// after a shift, so they must move with the managed nodes.
+	void shift_local_frame(const Vector3 &p_offset);
 	void set_proxy_mask(uint32_t p_mask);
 	void set_timing_enabled(bool p_enabled);
 	Dictionary get_last_solve() const;
@@ -49,6 +55,7 @@ private:
 	std::array<BoneChain, 2> legs{{{-1, -1, -1}, {-1, -1, -1}}};
 	std::array<FootPose, 2> last_feet;
 	Ref<GigantTerrainHeight> height;
+	Ref<GigantWorldCore> world_core;
 	Ref<PhysicsRayQueryParameters3D> proxy_query;
 	Variant hit_position_key;
 	double origin_x = 0.0;

@@ -42,6 +42,165 @@ class Rig:
 		return rest_to_rig * skeleton.get_bone_global_rest(bone).origin
 
 
+## Clone the validated visual hierarchy before attaching any runtime modifiers.
+## Keep skin, animation paths and material resources shared with the original.
+static func clone_visual_rig(source: Rig) -> Rig:
+	if source.source == "whitebox":
+		return make_whitebox(Color("535b65"))
+	var copy := Rig.new()
+	copy.root = source.root.duplicate(0) as Node3D
+	copy.skeleton = _clone_node(source.root, copy.root, source.skeleton) as Skeleton3D
+	copy.bones = source.bones
+	copy.source = source.source
+	copy.format_version = source.format_version
+	copy.rest_to_rig = source.rest_to_rig
+	copy.normalized_bounds = source.normalized_bounds
+	copy.seat_from_hips = source.seat_from_hips
+	copy.clips = source.clips
+	if source.player != null:
+		copy.player = _clone_node(source.root, copy.root, source.player) as AnimationPlayer
+	# Node.duplicate can rename anonymous nodes. Rebind the mesh by the
+	# structure of the cloned subtree, rather than retaining an old NodePath.
+	for mesh: MeshInstance3D in source.root.find_children("*", "MeshInstance3D", true, false):
+		var bound := mesh.get_node_or_null(mesh.skeleton)
+		if not bound is Skeleton3D or not source.root.is_ancestor_of(bound):
+			continue
+		var cloned_mesh := _clone_node(source.root, copy.root, mesh) as MeshInstance3D
+		var cloned_skeleton := _clone_node(source.root, copy.root, bound) as Skeleton3D
+		cloned_mesh.skeleton = cloned_mesh.get_path_to(cloned_skeleton)
+	return copy
+
+
+static func _clone_node(source: Node, copy: Node, node: Node) -> Node:
+	if node == source:
+		return copy
+	return _clone_node(source, copy, node.get_parent()).get_child(node.get_index())
+
+
+## Keep the neck weights and the original skinning for mixed body/head meshes.
+## Return the original mesh for body-only pieces and null for head-only pieces.
+static func first_person_mesh(node: MeshInstance3D, rig: Rig) -> Mesh:
+	var source := node.mesh as ArrayMesh
+	if source == null:
+		return node.mesh
+	var head: int = rig.bones["head"]
+	if node.skin == null:
+		var parent := node.get_parent()
+		while parent != rig.root:
+			if parent is BoneAttachment3D and parent.get_parent() == rig.skeleton:
+				var bone: int = parent.get_bone_idx()
+				if bone == head or (bone >= 0 and _is_ancestor(rig.skeleton, bone, head)):
+					return null
+			parent = parent.get_parent()
+		return source
+	if node.get_node_or_null(node.skeleton) != rig.skeleton:
+		return source
+	var head_binds := PackedByteArray()
+	head_binds.resize(node.skin.get_bind_count())
+	for index in head_binds.size():
+		var name_key := node.skin.get_bind_name(index)
+		var bone := node.skin.get_bind_bone(index) if name_key.is_empty() else rig.skeleton.find_bone(name_key)
+		if bone >= 0 and (bone == head or _is_ancestor(rig.skeleton, bone, head)):
+			head_binds[index] = 1
+
+	var surfaces: Array[Array] = []
+	surfaces.resize(source.get_surface_count())
+	var changed := false
+	for surface in source.get_surface_count():
+		var primitive := source.surface_get_primitive_type(surface)
+		var arrays := source.surface_get_arrays(surface)
+		if primitive == Mesh.PRIMITIVE_TRIANGLES and arrays[Mesh.ARRAY_BONES] != null:
+			var vertices: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+			var indices: PackedInt32Array = arrays[Mesh.ARRAY_INDEX] if arrays[Mesh.ARRAY_INDEX] != null else PackedInt32Array(range(vertices.size()))
+			var kept := _body_triangles(arrays, indices, head_binds)
+			if kept.size() != indices.size():
+				changed = true
+				if kept.is_empty():
+					continue
+				arrays[Mesh.ARRAY_INDEX] = kept
+		surfaces[surface] = arrays
+	if not changed:
+		return source
+
+	var body := ArrayMesh.new()
+	body.blend_shape_mode = source.blend_shape_mode
+	for shape in source.get_blend_shape_count():
+		body.add_blend_shape(source.get_blend_shape_name(shape))
+	for surface in surfaces.size():
+		if surfaces[surface].is_empty():
+			continue
+		body.add_surface_from_arrays(source.surface_get_primitive_type(surface), surfaces[surface],
+				source.surface_get_blend_shape_arrays(surface), {}, source.surface_get_format(surface))
+		var target := body.get_surface_count() - 1
+		body.surface_set_material(target, node.get_active_material(surface))
+		body.surface_set_name(target, source.surface_get_name(surface))
+	return body if body.get_surface_count() > 0 else null
+
+
+static func _body_triangles(arrays: Array, indices: PackedInt32Array, head_binds: PackedByteArray) -> PackedInt32Array:
+	var bone_ids: PackedInt32Array = arrays[Mesh.ARRAY_BONES]
+	var weights: PackedFloat32Array = arrays[Mesh.ARRAY_WEIGHTS]
+	var vertices: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+	if vertices.is_empty() or weights.size() != bone_ids.size():
+		return indices
+	@warning_ignore("integer_division")
+	var stride := bone_ids.size() / vertices.size()
+	var head_vertices := PackedByteArray()
+	head_vertices.resize(vertices.size())
+	for vertex in vertices.size():
+		var weight := 0.0
+		for slot in range(vertex * stride, (vertex + 1) * stride):
+			var bind := bone_ids[slot]
+			if bind >= 0 and bind < head_binds.size() and head_binds[bind] != 0:
+				weight += weights[slot]
+		# Leave neck vertices with minor head influence attached to the body.
+		head_vertices[vertex] = 1 if weight >= 0.5 else 0
+	var kept := PackedInt32Array()
+	for i in range(0, indices.size(), 3):
+		if head_vertices[indices[i]] == 0 and head_vertices[indices[i + 1]] == 0 and head_vertices[indices[i + 2]] == 0:
+			kept.append(indices[i])
+			kept.append(indices[i + 1])
+			kept.append(indices[i + 2])
+	return kept
+
+
+## Use Godot's mesh simplifier, preserving skin weights, UVs and material alpha.
+## Pin a reduced index buffer: a giant shadow's orthographic footprint is always
+## large in its 256 px viewport and distance-driven automatic LOD will not fire.
+static func reduced_visual_mesh(source: Mesh) -> Mesh:
+	if not source is ArrayMesh:
+		return source
+	var importer := ImporterMesh.from_mesh(source)
+	if importer == null:
+		return source
+	importer.generate_lods(60.0, 25.0, [])
+	var reduced := ArrayMesh.new()
+	reduced.blend_shape_mode = source.blend_shape_mode
+	for shape in importer.get_blend_shape_count():
+		reduced.add_blend_shape(importer.get_blend_shape_name(shape))
+	var simplified := false
+	for surface in importer.get_surface_count():
+		var arrays := importer.get_surface_arrays(surface)
+		var original: PackedInt32Array = arrays[Mesh.ARRAY_INDEX] if arrays[Mesh.ARRAY_INDEX] != null else PackedInt32Array()
+		if original.size() >= 192:
+			for level in importer.get_surface_lod_count(surface):
+				var indices := importer.get_surface_lod_indices(surface, level)
+				if indices.is_empty() or indices.size() >= original.size():
+					continue
+				arrays[Mesh.ARRAY_INDEX] = indices
+				simplified = true
+				if indices.size() <= original.size() * 0.28:
+					break
+		var shapes: Array[Array] = []
+		for shape in importer.get_blend_shape_count():
+			shapes.append(importer.get_surface_blend_shape_arrays(surface, shape))
+		reduced.add_surface_from_arrays(importer.get_surface_primitive_type(surface),
+				arrays, shapes, {}, importer.get_surface_format(surface))
+		reduced.surface_set_material(surface, importer.get_surface_material(surface))
+		reduced.surface_set_name(surface, importer.get_surface_name(surface))
+	return reduced if simplified and reduced.get_surface_count() == source.get_surface_count() else source
+
+
 static func load_character(paths: Array[String] = CANDIDATES) -> Rig:
 	for path in paths:
 		if FileAccess.file_exists(path):
@@ -344,6 +503,7 @@ static func make_whitebox(color: Color = Color("dedbd3")) -> Rig:
 	_box(surface, bone_ids["hips"], Vector3(0, 0.545, 0), Vector3(0.224, 0.112, 0.15))
 	_box(surface, bone_ids["spine"], Vector3(0, 0.647, 0), Vector3(0.226, 0.155, 0.14))
 	_box(surface, bone_ids["chest"], Vector3(0, 0.766, 0), Vector3(0.255, 0.150, 0.153))
+	_box(surface, bone_ids["chest"], Vector3(0, 0.844, 0), Vector3(0.064, 0.067, 0.067))
 	_box(surface, bone_ids["head"], Vector3(0, 0.922, 0.004), Vector3(0.131, 0.156, 0.131))
 	_box(surface, bone_ids["head"], Vector3(0, 0.913, 0.073), Vector3(0.031, 0.031, 0.023))
 	for side: String in ["left", "right"]:

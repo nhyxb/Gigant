@@ -34,7 +34,10 @@ func _run() -> void:
 	_expect(city.setup(SEED, height), "city baseline")
 	_expect(quality.load_from_file("res://data/profiles/gigant_profile_android.json"), "Android baseline")
 	_check_extended_tiers()
+	_check_depth_scaling()
+	_check_giant_grounding()
 	_check_sound()
+	_check_contact_shapes()
 	await _check_contact_scope()
 	await _check_streaming_and_destruction()
 	await _check_physics()
@@ -103,6 +106,65 @@ func _check_extended_tiers() -> void:
 			" macro stamps=", core.get_stats().macro_stamps, " sparse=", core.get_stats().dirty_chunks)
 
 
+func _center_depth(core: GigantWorldCore, kind: int, token: int, tier: int, wx: float) -> float:
+	var at := _coordinate(wx, 0.0)
+	core.submit_contact(kind, token, tier, at.chunk_x, at.chunk_z, at.offset, 0.0)
+	core.drain_impacts()
+	return core.height_delta(wx, 0.0)
+
+
+func _check_depth_scaling() -> void:
+	var core := _authority()
+	var foot_depths := [1.55, 3.1, 6.2, 12.4, 24.8, 35.07, 49.6, 70.14, 99.2, 140.29, 198.4, 280.58]
+	var seat_depths := [2.4, 4.8, 9.6, 19.2, 38.4, 54.31, 76.8, 108.61, 153.6, 217.22, 307.2, 434.45]
+	var foot := 0.0
+	var seat := 0.0
+	for tier in range(GigantGiantSimulation.MAX_TIER + 1):
+		var wx := 65536.0 * (tier + 1)
+		foot = -_center_depth(core, LEFT, tier + 1, tier, -wx)
+		seat = -_center_depth(core, SEAT, tier + 1, tier, wx)
+		_expect(absf(foot - foot_depths[tier]) < 0.005 and absf(seat - seat_depths[tier]) < 0.005,
+				"tier %d deepens the foot to %.2f m and the seat to %.2f m" % [tier, foot_depths[tier], seat_depths[tier]])
+	print("[stage4] maximum foot depth=%.2f m seat depth=%.2f m" % [foot, seat])
+
+
+func _root_gap(giant: GigantGiantSimulation, core: GigantWorldCore) -> float:
+	var position: Dictionary = giant.get_state().position
+	var offset: Vector3 = position.offset
+	var wx := float(position.chunk_x) * 64.0 + offset.x
+	var wz := float(position.chunk_z) * 64.0 + offset.z
+	return offset.y - height.sample_world_base(wx, wz) - core.height_delta(wx, wz)
+
+
+func _check_giant_grounding() -> void:
+	# ADR-20：巨人高度与通行读取「基准高度 + L0 当前差分」，与地表和人类碰撞面同源。
+	for tier: int in [0, 6]:
+		var core := _authority()
+		var giant := GigantGiantSimulation.new()
+		var wx := 8192.0 + tier * 65536.0
+		var wz := -4096.0
+		var start := _coordinate(wx, wz)
+		var metres := "%.0f m" % (50.0 * pow(2.0, tier))
+		_expect(giant.setup(quality, height, city, SEED, tier, start.chunk_x, start.chunk_z, start.offset),
+				"initialize %s grounding" % metres)
+		giant.attach_world_core(core)
+		_expect(_submit(core, SEAT, 1, tier, wx, wz), "seat lands under the standing %s giant" % metres)
+		var base: float = height.sample_world_base(wx, wz)
+		_expect(base + core.height_delta(wx, wz) < base - 0.5, "the seat lowers the ground beneath the %s root" % metres)
+		giant.step_controlled(1.0 / 60.0, Vector2.ZERO)
+		var still := _root_gap(giant, core)
+		_expect(absf(still) < 0.01, "a motionless %s giant settles onto the seat crater (%.3f m)" % [metres, still])
+		var worst := 0.0
+		for _step in (240 if tier == 0 else 600):
+			giant.step_controlled(1.0 / 60.0, Vector2.DOWN)
+			worst = maxf(worst, absf(_root_gap(giant, core)))
+		var end: Dictionary = giant.get_state().position
+		var offset: Vector3 = end.offset
+		var advanced := Vector2(float(end.chunk_x) * 64.0 + offset.x, float(end.chunk_z) * 64.0 + offset.z).distance_to(Vector2(wx, wz))
+		_expect(advanced > 4.0 and worst < 0.01, "%s root keeps the current surface while walking out of the crater (worst %.3f m)" %
+				[metres, worst])
+
+
 func _check_sound() -> void:
 	var core := _authority()
 	var wx := -4200000.0
@@ -156,6 +218,25 @@ func _find_buildings() -> Dictionary:
 			if not residential.is_empty() and not tall.is_empty():
 				return {"home": residential, "tall": tall, "anchor": anchor}
 	return {}
+
+
+func _check_contact_shapes() -> void:
+	var core := _authority()
+	var profile := GigantGiantSimulation.get_profile(2)
+	var left := GigantWorldCore.get_contact_outline(LEFT)
+	var right := GigantWorldCore.get_contact_outline(RIGHT)
+	_expect(left.size() == right.size() and left.size() > 8, "both soles use the detailed sole outline")
+	for i in left.size():
+		var other := right[right.size() - 1 - i]
+		_expect(other.is_equal_approx(Vector2(-left[i].x, left[i].y)), "soles are mirrored with the same winding")
+	var toe := Vector3(-0.31 * profile.foot_width_m, 0.0, -0.48 * profile.foot_length_m)
+	var contact := Transform3D(Basis(Vector3.UP, 0.62), Vector3(4.0, 0.0, -11.0))
+	_expect(core.contact_hits_human(LEFT, 2, contact, contact * toe, 0.0) and
+			not core.contact_hits_human(RIGHT, 2, contact, contact * toe, 0.0), "the rotated toes strike on opposite sides")
+	var hip := Vector3(0.35 * profile.seat_width_m, 0.0, -0.38 * profile.seat_length_m)
+	var knee := Vector3(hip.x, 0.0, -hip.z)
+	_expect(core.contact_hits_human(SEAT, 2, contact, contact * hip, 0.0) and
+			not core.contact_hits_human(SEAT, 2, contact, contact * knee, 0.0), "the seat widens at the hips and narrows towards the knees")
 
 
 func _check_contact_scope() -> void:
@@ -236,7 +317,8 @@ func _check_streaming_and_destruction() -> void:
 
 	core = _authority()
 	var anchor: Dictionary = fixtures.anchor
-	var start := _coordinate(anchor.anchor_wx, anchor.anchor_wz)
+	# Start the remote walk in a residential block so a sole crosses an actual lot.
+	var start := _coordinate(home.pos_wx, home.pos_wz)
 	var player := _coordinate(anchor.anchor_wx, anchor.anchor_wz - 10000.0)
 	var linux := GigantQualityProfile.new()
 	_expect(linux.load_from_file("res://data/profiles/gigant_profile_linux.json"), "Linux quality profile")
@@ -327,10 +409,10 @@ func _check_streaming_and_destruction() -> void:
 	# Keep the sound batching check on a deliberately dense seated footprint.
 	# A walking footprint is now allowed to touch just one building at a time.
 	var audible := _authority()
-	var at := _coordinate(anchor.anchor_wx, anchor.anchor_wz)
+	var at := _coordinate(home.pos_wx, home.pos_wz)
 	audible.set_listener(at.chunk_x, at.chunk_z, at.offset)
 	_expect(audible.submit_contact(SEAT, 1, 3, at.chunk_x, at.chunk_z, at.offset, 0.0),
-			"seated footprint at the city centre")
+			"seated footprint in a residential block")
 	var local_impact: Dictionary = audible.drain_impacts()[0]
 	var groups := 0
 	var counts := 0
@@ -425,6 +507,31 @@ func _check_physics() -> void:
 	_expect(stats.physics_map_writes == baseline_writes and stats.physics_map_overwrites == 0, "HeightMapShape3D stays static")
 	print("[stage4] convex hulls=", hulls, " descent_m=", deepest, " patch builds=", stats.footprint_proxy_builds,
 			" map_data overwrites=", stats.physics_map_overwrites)
+	# Above the old signed 16-bit limit, the Clipmap and Jolt still use the same pit floor.
+	var terrain := GigantTerrain.new()
+	root.add_child(terrain)
+	terrain.setup(SEED, TERRAIN_SHADER, height, 3, 0, 0, Vector3.ZERO)
+	terrain.set_world_core(core)
+	_expect(_submit(core, SEAT, 1, GigantGiantSimulation.MAX_TIER, 0, 0), "largest seat overlaps the small sole")
+	_expect(terrain.apply_crater_changes(core.drain_impacts()) > 0, "the deep stamp updates loaded Clipmap tiles")
+	terrain.flush_surface_control()
+	var floor_height := height.sample_world_base(0, 0) - 434.45
+	_expect(absf(terrain.surface_height(0, 0) - floor_height) < 0.001, "the Clipmap reaches the full seat depth")
+	# Probe the interior of one terrain triangle rather than a shared hull vertex.
+	var probe := Vector3(0.3, terrain.surface_height(0.3, 0.6), 0.6)
+	terrain.update_horizon(10000.0, false)
+	var level := terrain.get_node("TerrainL0") as MeshInstance3D
+	_expect(terrain.get_base_level() > 0 and level.custom_aabb.position.y < floor_height,
+			"terrain culling bounds contain the deep floor after switching levels")
+	human.position = probe + Vector3.UP * 0.05
+	stream.update_footprint_proxy(human)
+	await physics_frame
+	await physics_frame
+	var ray := PhysicsRayQueryParameters3D.create(probe + Vector3.UP * 2, probe - Vector3.UP * 2, 4)
+	var hit := human.get_world_3d().direct_space_state.intersect_ray(ray)
+	_expect(not hit.is_empty() and absf(hit.position.y - probe.y) < 0.005, "Jolt finds the same deep pit floor (expected %s, got %s)" %
+			[probe, hit.get("position", "no hit")])
+	terrain.queue_free()
 	human.queue_free()
 	stream.queue_free()
 	await process_frame

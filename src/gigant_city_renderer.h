@@ -6,6 +6,7 @@
 #include <godot_cpp/classes/multi_mesh.hpp>
 #include <godot_cpp/classes/multi_mesh_instance3d.hpp>
 #include <godot_cpp/classes/node3d.hpp>
+#include <godot_cpp/variant/aabb.hpp>
 #include <godot_cpp/variant/color.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/transform3d.hpp>
@@ -17,6 +18,7 @@
 
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace godot {
@@ -57,6 +59,9 @@ public:
 	/// 配置 LOD 切换阈值与阴影投射策略（带 12 m 滞后环防抖）。
 	void configure_lod_distances(double p_lod0_m, double p_lod1_m, double p_lod2_m,
 			bool p_lod1_cast_shadow);
+	void configure_kenney_lod(double p_shadow_m, double p_model_m, int64_t p_triangle_budget,
+			int32_t p_shadow_passes);
+	void configure_authored_full_models(double p_base_radius, double p_growth_per_tier, double p_stream_radius);
 	void set_palette_only(bool p_enabled);
 
 	/// 注册建筑原型（LOD0 必填，LOD1/LOD2 可为空；内部创建对应 GigantMultiMeshPool）。
@@ -86,7 +91,9 @@ public:
 	void on_s1_chunk_unloaded(int64_t p_chunk_x, int64_t p_chunk_z);
 
 	/// 相机移动更新 S0 动态 LOD（移动 >= 16 m 触发增量重评）。
-	int64_t update_camera_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset);
+	int64_t update_camera_global(int64_t p_chunk_x, int64_t p_chunk_z, const Vector3 &p_offset,
+			double p_giant_height_m = 0.0, double p_pullback_m = 0.0,
+			const Vector2 &p_focus_offset_xz = Vector2(), double p_delta = 0.0);
 
 	/// Trim a follow camera's local-space offset against nearby streamed bounds.
 	Vector3 clip_camera_local(const Vector3 &p_anchor, const Vector3 &p_camera, double p_clearance) const;
@@ -143,6 +150,9 @@ private:
 		Vector3 natural_size = Vector3(10.0f, 10.0f, 10.0f);
 		Color proxy_color = Color(0.8f, 0.8f, 0.8f, 1.0f);
 		int64_t pool_ids[3] = { -1, -1, -1 }; // LOD0, LOD1, LOD2
+		int32_t kenney_triangles = 0;
+		int32_t kenney_mid_triangles = 0;
+		bool fixed_authored_lod = false;
 		Ref<Mesh> standard_lod2;
 		Ref<Mesh> palette_lod2;
 	};
@@ -160,13 +170,28 @@ private:
 		double world_z = 0.0;
 		double placed_y = 0.0;
 		Vector3 ruin_size;
-		int32_t orient_deg = 0;
+		double orient_deg = 0.0;
+		bool decoration = false;
 		Vector3 scale_vec = Vector3(1.0f, 1.0f, 1.0f);
 		Vector3 far_scale_vec = Vector3(10.0f, 10.0f, 10.0f);
 		Color far_color = Color(0.8f, 0.8f, 0.8f, 1.0f);
 	};
 
+	struct LodTransition {
+		int64_t previous_pool;
+		int64_t overlap_triangles;
+		double elapsed = 0.0;
+	};
+
 	struct S1ProxyRecord {
+		struct Silhouette {
+			int64_t id;
+			ChunkKey chunk;
+			Transform3D transform;
+			Color color;
+			bool destroyed = false;
+		};
+		std::vector<Silhouette> silhouettes;
 		int64_t proxy_id = 0;
 		int64_t chunk_x = 0;
 		int64_t chunk_z = 0;
@@ -203,6 +228,15 @@ private:
 	bool lod1_cast_shadow = true;
 	bool palette_only = false;
 	double foundation_depth_m = 5.0;
+	double kenney_shadow_m = 0.0;
+	double kenney_model_m = 0.0;
+	double authored_full_model_radius = 0.0;
+	double authored_full_model_base = 0.0;
+	double authored_full_model_step = 0.0;
+	double authored_stream_radius = 0.0;
+	double last_authored_radius = 0.0;
+	int64_t kenney_triangle_budget = 0;
+	int32_t kenney_shadow_passes = 0;
 
 	// 相机与浮动原点全局状态（ADR-08 / ADR-10）
 	double cam_gx = 0.0;
@@ -211,6 +245,13 @@ private:
 	double last_lod_eval_gx = 0.0;
 	double last_lod_eval_gy = 0.0;
 	double last_lod_eval_gz = 0.0;
+	double focus_gx = 0.0;
+	double focus_gz = 0.0;
+	double last_lod_focus_gx = 0.0;
+	double last_lod_focus_gz = 0.0;
+	double lod1_extension_m = 0.0;
+	double lod2_extension_m = 0.0;
+	double last_lod2_extension_m = 0.0;
 	bool lod_eval_valid = false;
 	int64_t origin_chunk_x = 0;
 	int64_t origin_chunk_z = 0;
@@ -228,6 +269,9 @@ private:
 
 	// 活跃实例跟踪
 	std::unordered_map<int64_t, BuildingRecord> building_map;
+	std::unordered_set<int64_t> decoration_ids;
+	std::unordered_map<int64_t, LodTransition> lod_transitions;
+	int64_t lod_overlap_triangles = 0;
 	std::unordered_map<ChunkKey, std::vector<int64_t>, ChunkKeyHash> s0_chunk_buildings;
 	std::unordered_map<ChunkKey, int32_t, ChunkKeyHash> s0_block_refcount;
 	std::unordered_map<ChunkKey, std::vector<int64_t>, ChunkKeyHash> s0_chunk_blocks;
@@ -251,20 +295,29 @@ private:
 	int32_t _select_archetype(int64_t p_category, int64_t p_floors, uint64_t p_building_id) const;
 	int32_t _choose_lod_tier(const Archetype &p_arch, double p_dist, int32_t p_current_tier) const;
 	int64_t _pool_for_tier(const Archetype &p_arch, int32_t p_tier) const;
+	int64_t _kenney_cost(const Archetype &p_arch, int32_t p_tier) const;
+	int32_t _authored_lod(const BuildingRecord &p_rec, int32_t p_current_tier) const;
+	bool _switch_lod_tier(BuildingRecord &p_rec, int32_t p_tier, bool p_crossfade = false);
+	void _advance_lod_transitions(double p_delta);
+	void _release_lod_source(int64_t p_building_id, const LodTransition &p_transition);
 	Transform3D _make_building_transform(const BuildingRecord &p_rec, int32_t p_tier) const;
 	void _sync_pool_visibility(int64_t p_pool_id);
 	double _distance_to_camera(const BuildingRecord &p_rec) const;
+	double _distance_to_focus(const BuildingRecord &p_rec) const;
 	void _add_bridge_refs(int64_t p_chunk_x, int64_t p_chunk_z, const Dictionary &p_city, bool p_is_s0);
 	void _release_bridge_refs(int64_t p_chunk_x, int64_t p_chunk_z, bool p_is_s0);
 	bool _remove_building(int64_t p_building_id);
+	bool _footprint_clears_mesh(const AABB &p_bounds, const Transform3D &p_pose) const;
+	void _clear_footprint_objects();
 	int64_t _ruin_pool_of(int64_t p_building_id) const;
-	void _place_ruin(int64_t p_id, double p_wx, double p_wz, const Vector3 &p_size, int32_t p_orient_deg);
+	void _place_ruin(int64_t p_id, double p_wx, double p_wz, const Vector3 &p_size, double p_orient_deg);
 	void _refresh_ruin_heights(const std::vector<int64_t> &p_ids);
 	void _collapse_active_building(int64_t p_id);
 	void _refresh_s1_proxy_damage(const ChunkKey &p_block_key);
+	void _remove_s1_proxy_instances(S1ProxyRecord &p_record);
 	void _refresh_s1_proxy_visibility(const ChunkKey &p_block_key);
 
-	static Basis _basis_from_orient_and_scale(int32_t p_orient_deg, const Vector3 &p_scale);
+	static Basis _basis_from_orient_and_scale(double p_orient_deg, const Vector3 &p_scale);
 	static Color _zone_proxy_color(int64_t p_zone);
 	static int64_t _hash_pair(int64_t p_salt, int64_t p_a, int64_t p_b);
 };
